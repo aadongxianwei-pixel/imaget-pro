@@ -10,14 +10,23 @@ const progressWrap = document.getElementById('progressWrap');
 const progressBar = document.getElementById('progressBar');
 const renameTpl = document.getElementById('renameTpl');
 const renamePreview = document.getElementById('renamePreview');
+const scrollIntervalInput = document.getElementById('scrollIntervalMs');
+const scrollStepInput = document.getElementById('scrollStepPx');
+const pageInfo = document.getElementById('pageInfo');
+const btnPrevPage = document.getElementById('btnPrevPage');
+const btnNextPage = document.getElementById('btnNextPage');
 
-// 核心数据：key = 去重后的 URL
+const PAGE_SIZE = 60;
 const imagesMap = new Map();
+const renderedKeys = new Set();
+let currentPage = 1;
 let seqCounter = 0;
 let saveDir = '';
 let scrollTimer = null;
+let autoScrolling = false;
 let batchRunning = false;
 let batchAbort = false;
+let statsTimer = null;
 
 let filterState = {
   exts: new Set(['jpg', 'png', 'webp', 'gif', 'svg', 'avif']),
@@ -27,14 +36,23 @@ let filterState = {
   sortBy: 'order'
 };
 
-// 初始化
 (async () => {
   saveDir = await window.api.getDefaultDir();
   saveDirInput.value = saveDir;
   updateRenamePreview();
+  updateCounters();
 })();
 
-// 尝试将缩略图 URL 升级为原图（Shopify 等常见规则）
+function getScrollIntervalMs() {
+  const v = Number(scrollIntervalInput.value);
+  return Number.isFinite(v) && v >= 100 ? Math.min(v, 60000) : 1800;
+}
+
+function getScrollStepPx() {
+  const v = Number(scrollStepInput.value);
+  return Number.isFinite(v) && v >= 100 ? Math.min(v, 5000) : 750;
+}
+
 function tryUpgradeUrl(rawUrl) {
   if (!document.getElementById('chkUpgradeOrig').checked) return rawUrl;
   try {
@@ -100,37 +118,6 @@ function updateRenamePreview() {
 }
 renameTpl.addEventListener('input', updateRenamePreview);
 
-function addImage(raw) {
-  if (!raw || !raw.url || !/^https?:\/\//i.test(raw.url)) return;
-  const fallbackUrl = raw.url;
-  const upgradedUrl = tryUpgradeUrl(fallbackUrl);
-  const key = upgradedUrl;
-
-  if (imagesMap.has(key)) {
-    const ex = imagesMap.get(key);
-    if (raw.width > ex.width) ex.width = raw.width;
-    if (raw.height > ex.height) ex.height = raw.height;
-    if (raw.mime && !ex.mime) ex.mime = raw.mime;
-  } else {
-    const ref = raw.referer || webview.getURL() || '';
-    imagesMap.set(key, {
-      order: ++seqCounter,
-      url: key,
-      fallbackUrl,
-      mime: raw.mime || '',
-      ext: getExt(key, raw.mime || ''),
-      width: raw.width || 0,
-      height: raw.height || 0,
-      filename: getBaseFilename(key),
-      referer: ref,
-      domain: getDomain(ref),
-      pageTitle: raw.pageTitle || safePageTitle(),
-      selected: true
-    });
-  }
-  scheduleRender();
-}
-
 function matchesFilter(img) {
   if (!filterState.exts.has(img.ext)) return false;
   if (img.width > 0 && (img.width < filterState.minW || img.width > filterState.maxW)) return false;
@@ -152,76 +139,138 @@ function getVisibleSorted() {
   return list;
 }
 
-let renderQueued = false;
-function scheduleRender() {
-  if (renderQueued) return;
-  renderQueued = true;
-  requestAnimationFrame(() => {
-    renderQueued = false;
-    render();
+function createCardElement(img) {
+  const card = document.createElement('div');
+  card.className = `card${img.selected ? ' selected' : ''}`;
+  card.dataset.key = img.url;
+  const dim = img.width && img.height ? `${img.width}x${img.height}` : '...';
+
+  card.innerHTML = `
+    <input type="checkbox" class="card-check" ${img.selected ? 'checked' : ''} />
+    <span class="card-badge">${dim}</span>
+    <span class="card-ext">${img.ext}</span>
+    <img src="${img.fallbackUrl}" loading="lazy" />
+    <div class="card-name" title="${img.url}">${img.filename}</div>
+    <div class="card-btns">
+      <button class="btn-save-one">保存</button>
+      <button class="btn-copy-one">复制链</button>
+    </div>
+  `;
+
+  card.querySelector('.card-check').addEventListener('change', (e) => {
+    img.selected = e.target.checked;
+    card.classList.toggle('selected', img.selected);
+    updateCounters();
   });
+
+  const elImg = card.querySelector('img');
+  const badge = card.querySelector('.card-badge');
+  elImg.addEventListener('load', () => {
+    if (!img.width && elImg.naturalWidth) {
+      img.width = elImg.naturalWidth;
+      img.height = elImg.naturalHeight;
+      badge.textContent = `${img.width}x${img.height}`;
+    }
+  });
+  elImg.addEventListener('click', () => {
+    document.getElementById('lightboxImg').src = img.url;
+    document.getElementById('lightbox').classList.add('open');
+  });
+
+  card.querySelector('.btn-copy-one').addEventListener('click', async () => {
+    await window.api.copyText(img.url);
+    statusText.textContent = '已复制图片链接';
+  });
+
+  card.querySelector('.btn-save-one').addEventListener('click', () => downloadBatch([img]));
+  return card;
 }
 
-function render() {
+function updateCounters() {
   const visible = getVisibleSorted();
-  const selectedCount = visible.filter(i => i.selected).length;
+  const totalPages = Math.max(1, Math.ceil(visible.length / PAGE_SIZE));
+  if (currentPage > totalPages) currentPage = totalPages;
 
+  const selectedCount = visible.filter(i => i.selected).length;
   document.getElementById('countTotal').textContent = imagesMap.size;
   document.getElementById('countVisible').textContent = visible.length;
   btnSaveAll.textContent = `全部保存 (${selectedCount})`;
-
-  grid.innerHTML = '';
-  const frag = document.createDocumentFragment();
-
-  visible.forEach((img) => {
-    const card = document.createElement('div');
-    card.className = `card${img.selected ? ' selected' : ''}`;
-    const dim = img.width && img.height ? `${img.width}x${img.height}` : '...';
-
-    card.innerHTML = `
-      <input type="checkbox" class="card-check" ${img.selected ? 'checked' : ''} />
-      <span class="card-badge">${dim}</span>
-      <span class="card-ext">${img.ext}</span>
-      <img src="${img.fallbackUrl}" loading="lazy" />
-      <div class="card-name" title="${img.url}">${img.filename}</div>
-      <div class="card-btns">
-        <button class="btn-save-one">保存</button>
-        <button class="btn-copy-one">复制链</button>
-      </div>
-    `;
-
-    card.querySelector('.card-check').addEventListener('change', (e) => {
-      img.selected = e.target.checked;
-      scheduleRender();
-    });
-
-    const elImg = card.querySelector('img');
-    elImg.addEventListener('load', () => {
-      if (!img.width && elImg.naturalWidth) {
-        img.width = elImg.naturalWidth;
-        img.height = elImg.naturalHeight;
-        scheduleRender();
-      }
-    });
-    elImg.addEventListener('click', () => {
-      document.getElementById('lightboxImg').src = img.url;
-      document.getElementById('lightbox').classList.add('open');
-    });
-
-    card.querySelector('.btn-copy-one').addEventListener('click', async () => {
-      await window.api.copyText(img.url);
-      statusText.textContent = '已复制图片链接';
-    });
-
-    card.querySelector('.btn-save-one').addEventListener('click', () => downloadBatch([img]));
-    frag.appendChild(card);
-  });
-
-  grid.appendChild(frag);
+  pageInfo.textContent = `第 ${currentPage} / ${totalPages} 页（每页 ${PAGE_SIZE} 张）`;
+  btnPrevPage.disabled = currentPage <= 1;
+  btnNextPage.disabled = currentPage >= totalPages;
 }
 
-// 通道 B：扫描 DOM（img / srcset / data-src / picture / CSS背景图）
-async function scanDomImages() {
+function scheduleCounters() {
+  if (statsTimer) return;
+  statsTimer = setTimeout(() => {
+    statsTimer = null;
+    updateCounters();
+  }, 250);
+}
+
+function renderCurrentPage() {
+  const visible = getVisibleSorted();
+  const totalPages = Math.max(1, Math.ceil(visible.length / PAGE_SIZE));
+  if (currentPage > totalPages) currentPage = totalPages;
+
+  const start = (currentPage - 1) * PAGE_SIZE;
+  const pageItems = visible.slice(start, start + PAGE_SIZE);
+
+  grid.innerHTML = '';
+  renderedKeys.clear();
+  const frag = document.createDocumentFragment();
+  pageItems.forEach((img) => {
+    renderedKeys.add(img.url);
+    frag.appendChild(createCardElement(img));
+  });
+  grid.appendChild(frag);
+  grid.scrollTop = 0;
+  updateCounters();
+}
+
+function addImage(raw) {
+  if (!raw || !raw.url || !/^https?:\/\//i.test(raw.url)) return;
+  const fallbackUrl = raw.url;
+  const upgradedUrl = tryUpgradeUrl(fallbackUrl);
+  const key = upgradedUrl;
+
+  if (imagesMap.has(key)) {
+    const ex = imagesMap.get(key);
+    if (raw.width > ex.width) ex.width = raw.width;
+    if (raw.height > ex.height) ex.height = raw.height;
+    if (raw.mime && !ex.mime) ex.mime = raw.mime;
+    if (renderedKeys.has(key) && ex.width && ex.height) {
+      const card = grid.querySelector(`.card[data-key="${CSS.escape(key)}"]`);
+      if (card) card.querySelector('.card-badge').textContent = `${ex.width}x${ex.height}`;
+    }
+    return;
+  }
+
+  const ref = raw.referer || webview.getURL() || '';
+  const item = {
+    order: ++seqCounter,
+    url: key,
+    fallbackUrl,
+    mime: raw.mime || '',
+    ext: getExt(key, raw.mime || ''),
+    width: raw.width || 0,
+    height: raw.height || 0,
+    filename: getBaseFilename(key),
+    referer: ref,
+    domain: getDomain(ref),
+    pageTitle: raw.pageTitle || safePageTitle(),
+    selected: true
+  };
+  imagesMap.set(key, item);
+
+  if (filterState.sortBy === 'order' && currentPage === 1 && renderedKeys.size < PAGE_SIZE && matchesFilter(item)) {
+    renderedKeys.add(key);
+    grid.appendChild(createCardElement(item));
+  }
+  scheduleCounters();
+}
+
+async function scanDomImages(includeBg = false) {
   try {
     const res = await webview.executeJavaScript(`
       (() => {
@@ -254,16 +303,19 @@ async function scanDomImages() {
           if (u && u.startsWith('http')) out.push({ url: u, width: 0, height: 0 });
         });
 
-        document.querySelectorAll('*').forEach(el => {
-          const bg = getComputedStyle(el).backgroundImage;
-          if (bg && bg !== 'none') {
-            const m = bg.match(/url\\(["']?([^"')]+)["']?\\)/);
-            if (m && m[1]) {
-              const u = toAbs(m[1]);
-              if (u && u.startsWith('http')) out.push({ url: u, width: 0, height: 0 });
+        if (${includeBg ? 'true' : 'false'}) {
+          const nodes = document.querySelectorAll('div, section, header, a, figure');
+          for (let i = 0; i < Math.min(nodes.length, 1500); i++) {
+            const bg = getComputedStyle(nodes[i]).backgroundImage;
+            if (bg && bg !== 'none') {
+              const m = bg.match(/url\\(["']?([^"')]+)["']?\\)/);
+              if (m && m[1]) {
+                const u = toAbs(m[1]);
+                if (u && u.startsWith('http')) out.push({ url: u, width: 0, height: 0 });
+              }
             }
           }
-        });
+        }
         return { title: document.title, href: location.href, items: out };
       })();
     `);
@@ -273,7 +325,6 @@ async function scanDomImages() {
   } catch {}
 }
 
-// 自动点击“加载更多 / 下一页”
 async function tryClickLoadMore() {
   if (!document.getElementById('chkLoadMore').checked) return false;
   const words = document.getElementById('loadMoreWords').value
@@ -295,7 +346,7 @@ async function tryClickLoadMore() {
           if (!txt || txt.length > 35) continue;
           if (words.some(w => txt.includes(w))) {
             const last = Number(el.dataset.__clickedAt || 0);
-            if (Date.now() - last < 2500) continue;
+            if (Date.now() - last < 3000) continue;
             el.dataset.__clickedAt = String(Date.now());
             el.scrollIntoView({ behavior: 'smooth', block: 'center' });
             el.click();
@@ -310,7 +361,6 @@ async function tryClickLoadMore() {
   }
 }
 
-// 通过 Chromium Canvas 无依赖转换格式（支持 WebP/AVIF/SVG -> JPG/PNG/WebP）
 async function convertViaCanvas(uint8, srcMime, targetFmt, quality) {
   const blob = new Blob([uint8], { type: srcMime || 'image/png' });
   const blobUrl = URL.createObjectURL(blob);
@@ -341,7 +391,6 @@ async function convertViaCanvas(uint8, srcMime, targetFmt, quality) {
   }
 }
 
-// 批量下载（含 MD5 去重 + 格式转换 + 自定义重命名 + 子文件夹）
 async function downloadBatch(items) {
   if (!items.length) return;
   const batchId = 'b_' + Date.now();
@@ -356,6 +405,7 @@ async function downloadBatch(items) {
   progressBar.style.width = '0%';
 
   let done = 0, dup = 0, fail = 0;
+  let lastError = '';
   let cursor = 0;
   const limit = 4;
 
@@ -373,6 +423,7 @@ async function downloadBatch(items) {
         });
         if (!fetched.ok) {
           fail++;
+          lastError = fetched.error || 'fetch failed';
         } else if (fetched.duplicate) {
           dup++;
         } else {
@@ -382,12 +433,10 @@ async function downloadBatch(items) {
             try {
               outBuf = await convertViaCanvas(fetched.buffer, fetched.mime, targetFmt, quality);
               outExt = targetFmt;
-            } catch {
-              // 转换失败则自动保留原图写入，避免丢文件
-            }
+            } catch {}
           }
           const subfolder = useSubfolder ? (item.pageTitle || item.domain) : '';
-          await window.api.saveImageFile({
+          const saveRes = await window.api.saveImageFile({
             batchId,
             buffer: outBuf,
             saveDir,
@@ -395,32 +444,53 @@ async function downloadBatch(items) {
             filename: formatName(item, idx + 1),
             ext: outExt
           });
-          done++;
+          if (saveRes && saveRes.ok === false) {
+            fail++;
+            lastError = saveRes.error || 'save failed';
+          } else {
+            done++;
+          }
         }
-      } catch {
+      } catch (err) {
         fail++;
+        lastError = err.message || String(err);
       }
 
       const processed = done + dup + fail;
       progressBar.style.width = `${Math.round((processed / items.length) * 100)}%`;
-      statusText.textContent = `进度 ${processed}/${items.length}（成功 ${done}，去重跳过 ${dup}，失败 ${fail}）`;
+      const errTip = lastError ? ` | 原因: ${lastError}` : '';
+      statusText.textContent = `进度 ${processed}/${items.length}（成功 ${done}，去重 ${dup}，失败 ${fail}${errTip}）`;
     }
   };
 
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
   await window.api.endBatch(batchId);
   btnSaveAll.disabled = false;
-  statusText.textContent = `完成！成功 ${done} 张，去重跳过 ${dup} 张，失败 ${fail} 张`;
+  const errTip = lastError ? ` | 最后报错: ${lastError}` : '';
+  statusText.textContent = `完成！成功 ${done} 张，去重跳过 ${dup} 张，失败 ${fail} 张${errTip}`;
 }
 
-// 自动滚动开关
 function stopAutoScroll() {
+  autoScrolling = false;
   if (scrollTimer) {
-    clearInterval(scrollTimer);
+    clearTimeout(scrollTimer);
     scrollTimer = null;
   }
   btnAutoScroll.textContent = '自动滚动';
   btnAutoScroll.className = 'primary';
+}
+
+async function autoScrollTick() {
+  if (!autoScrolling) return;
+  try {
+    const step = getScrollStepPx();
+    await webview.executeJavaScript(`window.scrollBy({ top: ${step}, behavior: "smooth" });`);
+    await scanDomImages(false);
+    await tryClickLoadMore();
+  } catch {}
+  if (autoScrolling) {
+    scrollTimer = setTimeout(autoScrollTick, getScrollIntervalMs());
+  }
 }
 
 btnAutoScroll.addEventListener('click', () => {
@@ -429,22 +499,16 @@ btnAutoScroll.addEventListener('click', () => {
     batchStatus.textContent = '正在停止批量...';
     return;
   }
-  if (scrollTimer) {
+  if (autoScrolling) {
     stopAutoScroll();
     return;
   }
+  autoScrolling = true;
   btnAutoScroll.textContent = '停止滚动';
   btnAutoScroll.className = 'danger';
-  scrollTimer = setInterval(async () => {
-    try {
-      await webview.executeJavaScript('window.scrollBy({ top: 750, behavior: "smooth" });');
-      await scanDomImages();
-      await tryClickLoadMore();
-    } catch {}
-  }, 950);
+  autoScrollTick();
 });
 
-// 批量 URL 队列执行
 function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 function loadUrlAndWait(url, timeoutMs = 18000) {
   return new Promise((resolve) => {
@@ -456,12 +520,8 @@ function loadUrlAndWait(url, timeoutMs = 18000) {
   });
 }
 
-document.getElementById('btnOpenBatch').addEventListener('click', () => {
-  document.getElementById('batchModal').classList.add('open');
-});
-document.getElementById('btnCloseBatch').addEventListener('click', () => {
-  document.getElementById('batchModal').classList.remove('open');
-});
+document.getElementById('btnOpenBatch').addEventListener('click', () => document.getElementById('batchModal').classList.add('open'));
+document.getElementById('btnCloseBatch').addEventListener('click', () => document.getElementById('batchModal').classList.remove('open'));
 document.getElementById('btnStartBatch').addEventListener('click', async () => {
   const urls = document.getElementById('batchUrlsInput').value
     .split(/\r?\n/).map(s => s.trim()).filter(Boolean)
@@ -483,17 +543,17 @@ document.getElementById('btnStartBatch').addEventListener('click', async () => {
     batchStatus.textContent = `批量 ${i + 1}/${urls.length}：加载中...`;
     await loadUrlAndWait(urls[i]);
     await wait(waitMs);
-    await scanDomImages();
+    await scanDomImages(true);
 
     let lastHeight = 0, stall = 0;
     for (let step = 0; step < maxSteps; step++) {
       if (batchAbort) break;
       batchStatus.textContent = `批量 ${i + 1}/${urls.length}：滚动 ${step + 1}/${maxSteps}`;
-      await webview.executeJavaScript('window.scrollBy({ top: 900, behavior: "smooth" });').catch(() => {});
-      await wait(950);
-      await scanDomImages();
+      await webview.executeJavaScript(`window.scrollBy({ top: ${getScrollStepPx()}, behavior: "smooth" });`).catch(() => {});
+      await wait(getScrollIntervalMs());
+      await scanDomImages(false);
       const clicked = await tryClickLoadMore();
-      if (clicked) { stall = 0; await wait(1200); continue; }
+      if (clicked) { stall = 0; await wait(Math.max(1200, getScrollIntervalMs())); continue; }
       const h = await webview.executeJavaScript('document.body.scrollHeight').catch(() => 0);
       if (h === lastHeight) { stall++; if (stall >= 3) break; } else { stall = 0; lastHeight = h; }
     }
@@ -505,10 +565,26 @@ document.getElementById('btnStartBatch').addEventListener('click', async () => {
   batchStatus.textContent = batchAbort ? '批量已停止' : `批量完成（共 ${urls.length} 页）`;
 });
 
-// 监听网络抓图
 window.api.onImageDetected((d) => addImage(d));
 
-// 导航栏与面板按钮
+// 接收真 Chrome 插件传回的图片
+window.api.onExternalImages((payload) => {
+  const list = Array.isArray(payload.images) ? payload.images : [];
+  const ref = payload.url || '';
+  const title = payload.title || '';
+  list.forEach((item) => addImage({ ...item, referer: ref, pageTitle: title }));
+  statusText.textContent = `已从真 Chrome 导入 ${list.length} 张图片（${title || ref}）`;
+  renderCurrentPage();
+});
+
+btnPrevPage.addEventListener('click', () => {
+  if (currentPage > 1) { currentPage--; renderCurrentPage(); }
+});
+btnNextPage.addEventListener('click', () => {
+  const totalPages = Math.max(1, Math.ceil(getVisibleSorted().length / PAGE_SIZE));
+  if (currentPage < totalPages) { currentPage++; renderCurrentPage(); }
+});
+
 document.getElementById('btnGo').addEventListener('click', () => {
   let u = urlInput.value.trim();
   if (!/^https?:\/\//i.test(u)) u = 'https://' + u;
@@ -518,21 +594,26 @@ urlInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') document.ge
 document.getElementById('btnBack').addEventListener('click', () => webview.goBack());
 document.getElementById('btnForward').addEventListener('click', () => webview.goForward());
 document.getElementById('btnReload').addEventListener('click', () => webview.reload());
-document.getElementById('btnClear').addEventListener('click', () => { imagesMap.clear(); scheduleRender(); });
-document.getElementById('btnScanNow').addEventListener('click', scanDomImages);
+document.getElementById('btnClear').addEventListener('click', () => {
+  imagesMap.clear();
+  renderedKeys.clear();
+  currentPage = 1;
+  renderCurrentPage();
+});
+document.getElementById('btnScanNow').addEventListener('click', () => scanDomImages(true));
 
 webview.addEventListener('did-navigate', (e) => { urlInput.value = e.url; });
-webview.addEventListener('did-finish-load', () => { scanDomImages(); });
+webview.addEventListener('did-finish-load', () => { scanDomImages(true); });
 
 document.getElementById('btnSelectAll').addEventListener('click', () => {
   const vis = getVisibleSorted();
   const allOn = vis.every(i => i.selected);
   vis.forEach(i => { i.selected = !allOn; });
-  scheduleRender();
+  renderCurrentPage();
 });
 document.getElementById('btnInvertSel').addEventListener('click', () => {
   getVisibleSorted().forEach(i => { i.selected = !i.selected; });
-  scheduleRender();
+  renderCurrentPage();
 });
 
 document.getElementById('btnChangeDir').addEventListener('click', async () => {
@@ -545,7 +626,6 @@ btnSaveAll.addEventListener('click', () => {
   downloadBatch(targets);
 });
 
-// 筛选弹窗
 const filterModal = document.getElementById('filterModal');
 document.getElementById('btnOpenFilter').addEventListener('click', () => filterModal.classList.add('open'));
 document.getElementById('btnCloseFilter').addEventListener('click', () => filterModal.classList.remove('open'));
@@ -574,21 +654,11 @@ document.getElementById('btnApplyFilter').addEventListener('click', () => {
     exclude: document.getElementById('kwExclude').value.split(/[,，]/).map(s => s.trim().toLowerCase()).filter(Boolean),
     sortBy: document.getElementById('sortBy').value
   };
+  currentPage = 1;
   filterModal.classList.remove('open');
-  scheduleRender();
+  renderCurrentPage();
 });
 
-// 灯箱关闭
 document.getElementById('lightbox').addEventListener('click', () => {
   document.getElementById('lightbox').classList.remove('open');
-});
-
-// 接收真 Chrome 插件传回的图片
-window.api.onExternalImages((payload) => {
-  const list = Array.isArray(payload.images) ? payload.images : [];
-  const ref = payload.url || '';
-  const title = payload.title || '';
-  list.forEach((item) => addImage({ ...item, referer: ref, pageTitle: title }));
-  statusText.textContent = `已从真 Chrome 导入 ${list.length} 张图片（${title || ref}）`;
-  renderCurrentPage();
 });
