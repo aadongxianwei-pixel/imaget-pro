@@ -343,10 +343,10 @@ async function scanDomImages(includeBg = false) {
   } catch {}
 }
 
-// 通用智能翻页：文字按钮 + 图标箭头(rel=next/aria-label/class/›) + 高亮页码+1
+// 强力通用翻页引擎：支持纯图标 >、长页脚、React/Vue 乱码类名、数字序列页码+1
 async function tryClickLoadMore() {
   if (!document.getElementById('chkLoadMore').checked) return false;
-  if (Date.now() - lastPageClickTime < 3000) return false;
+  if (Date.now() - lastPageClickTime < 3200) return false;
 
   const extraWords = document.getElementById('loadMoreWords').value
     .split(/[,，]/).map(s => s.trim().toLowerCase()).filter(Boolean);
@@ -363,47 +363,61 @@ async function tryClickLoadMore() {
         const isVisible = (el) => {
           if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
           const r = el.getBoundingClientRect();
-          if (r.width < 16 || r.height < 16) return false;
+          if (r.width < 12 || r.height < 12) return false;
           const st = getComputedStyle(el);
           if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
           return true;
         };
+        const isInViewport = (el) => {
+          const r = el.getBoundingClientRect();
+          return r.bottom > 0 && r.top < window.innerHeight + 260;
+        };
         const fire = (el) => {
+          if (!el) return false;
           const last = Number(el.dataset.__ipClicked || 0);
           if (Date.now() - last < 3500) return false;
           el.dataset.__ipClicked = String(Date.now());
           el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          el.click();
+          const rect = el.getBoundingClientRect();
+          const cx = rect.left + rect.width / 2;
+          const cy = rect.top + rect.height / 2;
+          const opts = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy };
+          try { el.dispatchEvent(new PointerEvent('pointerdown', opts)); } catch {}
+          try { el.dispatchEvent(new MouseEvent('mousedown', opts)); } catch {}
+          try { el.dispatchEvent(new MouseEvent('mouseup', opts)); } catch {}
+          try { el.dispatchEvent(new MouseEvent('click', opts)); } catch {}
+          try { el.click(); } catch {}
           return true;
         };
 
         const docH = Math.max(document.body.scrollHeight, document.documentElement.scrollHeight);
-        const nearBottom = (window.innerHeight + window.scrollY) >= (docH - 900);
-
-        // 1. 优先点击文字“加载更多”类按钮
-        const loadMoreOnly = ['加载更多', '查看更多', 'load more', 'show more', 'mostra di più', 'voir plus', 'charger plus', 'mehr laden'];
+        const nearBottom = (window.innerHeight + window.scrollY) >= (docH - 2200);
         const allBtns = Array.from(document.querySelectorAll('button, a, [role="button"]'));
+
+        // 1. 优先点击文字“加载更多”类按钮（不限于底部）
+        const loadMoreOnly = ['加载更多', '查看更多', 'load more', 'show more', 'mostra di più', 'voir plus', 'charger plus', 'mehr laden'];
         for (const el of allBtns) {
-          if (!isVisible(el)) continue;
+          if (!isVisible(el) || !isInViewport(el)) continue;
           const txt = (el.innerText || el.textContent || '').trim().toLowerCase();
           if (!txt || txt.length > 35) continue;
           if (loadMoreOnly.some(w => txt.includes(w)) && fire(el)) return 'load-more';
         }
 
-        // 以下分页跳转仅在接近底部时触发，防止提前跳过当前页商品
-        if (!nearBottom) return false;
+        // 以下分页跳转仅在接近底部（兼容长页脚）或翻页条进入屏幕时触发
+        if (!nearBottom && window.scrollY < 500) return false;
 
-        // 2. 语义属性匹配（专治纯图标 > 箭头，如 edel-optics 等欧洲电商站）
+        // 2. 语义属性匹配
         const attrSelectors = [
           'a[rel="next"]',
           'link[rel="next"]',
-          'a[aria-label*="next" i], button[aria-label*="next" i]',
-          'a[aria-label*="suivant" i], button[aria-label*="suivant" i]',
-          'a[aria-label*="weiter" i], button[aria-label*="weiter" i]',
-          'a[aria-label*="下一页" i], button[aria-label*="下一页" i]',
-          'a[title*="next" i], button[title*="next" i]',
-          'a[title*="suivant" i], button[title*="suivant" i]',
-          '.next a, a.next, button.next, li.next > a, [class*="pagination"] [class*="next"], [class*="pager"] [class*="next"], [class*="arrow-right"], [class*="chevron-right"]'
+          '[aria-label*="next" i]',
+          '[aria-label*="suivant" i]',
+          '[aria-label*="weiter" i]',
+          '[aria-label*="下一页" i]',
+          '[title*="next" i]',
+          '[title*="suivant" i]',
+          '[data-testid*="next" i]',
+          '.next a, a.next, button.next, li.next > a, [class*="pagination" i] [class*="next" i], [class*="pager" i] [class*="next" i], [class*="arrow-right" i], [class*="chevron-right" i]'
         ];
         for (const sel of attrSelectors) {
           const el = document.querySelector(sel);
@@ -412,58 +426,93 @@ async function tryClickLoadMore() {
             location.href = el.href;
             return 'link-next';
           }
-          if (isVisible(el) && fire(el)) return 'attr-next';
+          const target = el.closest('a, button, [role="button"]') || el;
+          if (isVisible(target) && (nearBottom || isInViewport(target)) && fire(target)) return 'attr-next';
         }
 
-        // 3. 通用文字/符号下一页（含 › » > →）
+        // 3. 符号 / 文字下一页
         for (const el of allBtns) {
-          if (!isVisible(el)) continue;
+          if (!isVisible(el) || !(nearBottom || isInViewport(el))) continue;
           const txt = (el.innerText || el.textContent || '').trim().toLowerCase();
           if (!txt || txt.length > 25) continue;
-          if (['>', '›', '»', '→'].includes(txt) || words.some(w => txt === w || txt.includes(w))) {
+          if (['>', '›', '»', '→', 'next', 'suivant'].includes(txt) || words.some(w => txt === w)) {
             if (fire(el)) return 'text-next';
           }
         }
 
-        // 4. 高亮当前页码 + 1 兜底（例如 2 3 4 [5] 6 7 8 → 自动点 6）
-        const containers = Array.from(document.querySelectorAll('nav, ul, [class*="paginat" i], [class*="pager" i], [class*="pages" i]'));
-        for (const box of containers) {
-          const items = Array.from(box.querySelectorAll('a, button, li, span')).filter(el => {
-            if (!isVisible(el)) return false;
-            const t = (el.innerText || el.textContent || '').trim();
-            return /^\\d{1,4}$/.test(t) && el.children.length === 0;
-          });
-          if (items.length < 3) continue;
+        // 4. 无视类名的通用“数字翻页条”识别（专门攻克 (1) 2 3 ... 42 > 和 2 3 4 [5] 6 7 8 >）
+        const numEls = Array.from(document.querySelectorAll('a, button, li, span')).filter(el => {
+          if (!isVisible(el)) return false;
+          if (el.children.length > 1) return false;
+          const t = (el.innerText || el.textContent || '').trim();
+          return /^\\d{1,4}$/.test(t) && (nearBottom || isInViewport(el));
+        });
 
-          // 找出高亮/当前页码元素
+        // 按共同祖先聚类，找到至少包含 3 个页码数字的翻页容器
+        const groups = new Map();
+        for (const el of numEls) {
+          const p = el.parentElement;
+          if (!p) continue;
+          // 往上最多找 2 层作为翻页条容器
+          const key = (p.tagName === 'LI' && p.parentElement) ? p.parentElement : p;
+          if (!groups.has(key)) groups.set(key, []);
+          groups.get(key).push(el);
+        }
+
+        for (const [box, items] of groups.entries()) {
+          const nums = items.map(el => parseInt((el.innerText || '').trim(), 10));
+          const uniq = Array.from(new Set(nums)).sort((a, b) => a - b);
+          if (uniq.length < 3) continue;
+          // 必须至少有一对连续数字（如 1-2 或 5-6），避免误点普通数字
+          let hasConsecutive = false;
+          for (let i = 1; i < uniq.length; i++) {
+            if (uniq[i] === uniq[i - 1] + 1) { hasConsecutive = true; break; }
+          }
+          if (!hasConsecutive) continue;
+
+          // 判断当前页码
           let activeNum = null;
           for (const el of items) {
-            const cls = (el.className + ' ' + (el.parentElement ? el.parentElement.className : '')).toLowerCase();
-            const aria = el.getAttribute('aria-current') || (el.parentElement ? el.parentElement.getAttribute('aria-current') : '');
-            const isActive = /active|current|selected/.test(cls) || aria === 'page';
-            if (isActive) { activeNum = parseInt(el.innerText.trim(), 10); break; }
+            const selfCls = (el.className || '').toString().toLowerCase();
+            const parentCls = (el.parentElement && el.parentElement.className || '').toString().toLowerCase();
+            const ariaCur = el.getAttribute('aria-current') || (el.parentElement && el.parentElement.getAttribute('aria-current')) || '';
+            if (/active|current|selected|is-current/.test(selfCls + ' ' + parentCls) || ariaCur === 'page' || el.disabled) {
+              activeNum = parseInt((el.innerText || '').trim(), 10);
+              break;
+            }
           }
-          // 若无 active 类名，尝试通过背景色突出的按钮判断当前页
+          // 若无语义属性，按唯一突出背景色判断（如灰蓝圆底/橙色圆底）
           if (activeNum === null) {
             const bgCount = {};
             items.forEach(el => {
               const bg = getComputedStyle(el).backgroundColor;
               bgCount[bg] = (bgCount[bg] || 0) + 1;
             });
-            const unique = items.find(el => bgCount[getComputedStyle(el).backgroundColor] === 1);
-            if (unique) activeNum = parseInt(unique.innerText.trim(), 10);
+            const uniqueBg = items.find(el => bgCount[getComputedStyle(el).backgroundColor] === 1 && getComputedStyle(el).backgroundColor !== 'rgba(0, 0, 0, 0)');
+            if (uniqueBg) activeNum = parseInt((uniqueBg.innerText || '').trim(), 10);
           }
 
+          // 策略 4a：点高亮页码的下一个数字 (activeNum + 1)
           if (activeNum !== null) {
-            const nextEl = items.find(el => parseInt(el.innerText.trim(), 10) === activeNum + 1);
+            const nextEl = items.find(el => parseInt((el.innerText || '').trim(), 10) === activeNum + 1);
             if (nextEl) {
-              const clickable = nextEl.closest('a, button') || nextEl;
+              const clickable = nextEl.closest('a, button, [role="button"]') || nextEl;
               if (fire(clickable)) return 'page-' + (activeNum + 1);
+            }
+          }
+
+          // 策略 4b：点翻页条最右侧的图标箭头按钮 (>)
+          const boxBtns = Array.from(box.querySelectorAll('a, button, [role="button"]')).filter(isVisible);
+          const lastBtn = boxBtns[boxBtns.length - 1];
+          const maxNumEl = items.find(el => parseInt((el.innerText || '').trim(), 10) === uniq[uniq.length - 1]);
+          if (lastBtn && maxNumEl && lastBtn !== maxNumEl && !lastBtn.contains(maxNumEl)) {
+            const t = (lastBtn.innerText || '').trim();
+            if (t === '' || ['>', '›', '»', '→'].includes(t)) {
+              if (fire(lastBtn)) return 'arrow-last';
             }
           }
         }
 
-        // 5. 兜底：从 URL 参数中直接递增页码（例如 ?p=5 / ?page=5）
         return false;
       })();
     `);
@@ -618,7 +667,7 @@ async function autoScrollTick() {
     turned = await tryClickLoadMore();
   } catch {}
   if (autoScrolling) {
-    const nextDelay = turned ? Math.max(2500, getScrollIntervalMs()) : getScrollIntervalMs();
+    const nextDelay = turned ? Math.max(3000, getScrollIntervalMs()) : getScrollIntervalMs();
     scrollTimer = setTimeout(autoScrollTick, nextDelay);
   }
 }
@@ -682,7 +731,7 @@ document.getElementById('btnStartBatch').addEventListener('click', async () => {
       await wait(getScrollIntervalMs());
       await scanDomImages(false);
       const clicked = await tryClickLoadMore();
-      if (clicked) { stall = 0; await wait(Math.max(2000, getScrollIntervalMs())); continue; }
+      if (clicked) { stall = 0; await wait(Math.max(2500, getScrollIntervalMs())); continue; }
       const h = await webview.executeJavaScript('document.body.scrollHeight').catch(() => 0);
       if (h === lastHeight) { stall++; if (stall >= 3) break; } else { stall = 0; lastHeight = h; }
     }
