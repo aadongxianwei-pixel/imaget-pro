@@ -582,3 +582,13 @@ document.getElementById('btnApplyFilter').addEventListener('click', () => {
 document.getElementById('lightbox').addEventListener('click', () => {
   document.getElementById('lightbox').classList.remove('open');
 });
+
+// 接收真 Chrome 插件传回的图片
+window.api.onExternalImages((payload) => {
+  const list = Array.isArray(payload.images) ? payload.images : [];
+  const ref = payload.url || '';
+  const title = payload.title || '';
+  list.forEach((item) => addImage({ ...item, referer: ref, pageTitle: title }));
+  statusText.textContent = `已从真 Chrome 导入 ${list.length} 张图片（${title || ref}）`;
+  renderCurrentPage();
+});
