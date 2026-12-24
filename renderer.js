@@ -29,6 +29,7 @@ let batchAbort = false;
 let dlRunning = false;
 let dlAbort = false;
 let statsTimer = null;
+let lastPageClickTime = 0;
 
 let filterState = {
   exts: new Set(['jpg', 'png', 'webp', 'gif', 'svg', 'avif']),
@@ -342,37 +343,137 @@ async function scanDomImages(includeBg = false) {
   } catch {}
 }
 
+// 通用智能翻页：文字按钮 + 图标箭头(rel=next/aria-label/class/›) + 高亮页码+1
 async function tryClickLoadMore() {
   if (!document.getElementById('chkLoadMore').checked) return false;
-  const words = document.getElementById('loadMoreWords').value
+  if (Date.now() - lastPageClickTime < 3000) return false;
+
+  const extraWords = document.getElementById('loadMoreWords').value
     .split(/[,，]/).map(s => s.trim().toLowerCase()).filter(Boolean);
-  if (!words.length) return false;
+  const words = Array.from(new Set([
+    ...extraWords,
+    'voir plus', 'charger plus', 'suivant', 'page suivante',
+    'mehr laden', 'weiter', 'successivo', 'siguiente', 'volgende'
+  ]));
 
   try {
-    return await webview.executeJavaScript(`
+    const clicked = await webview.executeJavaScript(`
       (() => {
         const words = ${JSON.stringify(words)};
-        const els = Array.from(document.querySelectorAll('button, a, [role="button"]'));
-        for (const el of els) {
-          const rect = el.getBoundingClientRect();
-          if (rect.width < 20 || rect.height < 16) continue;
-          if (el.disabled) continue;
-          const style = getComputedStyle(el);
-          if (style.visibility === 'hidden' || style.display === 'none') continue;
+        const isVisible = (el) => {
+          if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+          const r = el.getBoundingClientRect();
+          if (r.width < 16 || r.height < 16) return false;
+          const st = getComputedStyle(el);
+          if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+          return true;
+        };
+        const fire = (el) => {
+          const last = Number(el.dataset.__ipClicked || 0);
+          if (Date.now() - last < 3500) return false;
+          el.dataset.__ipClicked = String(Date.now());
+          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          el.click();
+          return true;
+        };
+
+        const docH = Math.max(document.body.scrollHeight, document.documentElement.scrollHeight);
+        const nearBottom = (window.innerHeight + window.scrollY) >= (docH - 900);
+
+        // 1. 优先点击文字“加载更多”类按钮
+        const loadMoreOnly = ['加载更多', '查看更多', 'load more', 'show more', 'mostra di più', 'voir plus', 'charger plus', 'mehr laden'];
+        const allBtns = Array.from(document.querySelectorAll('button, a, [role="button"]'));
+        for (const el of allBtns) {
+          if (!isVisible(el)) continue;
           const txt = (el.innerText || el.textContent || '').trim().toLowerCase();
           if (!txt || txt.length > 35) continue;
-          if (words.some(w => txt.includes(w))) {
-            const last = Number(el.dataset.__clickedAt || 0);
-            if (Date.now() - last < 3000) continue;
-            el.dataset.__clickedAt = String(Date.now());
-            el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-            el.click();
-            return true;
+          if (loadMoreOnly.some(w => txt.includes(w)) && fire(el)) return 'load-more';
+        }
+
+        // 以下分页跳转仅在接近底部时触发，防止提前跳过当前页商品
+        if (!nearBottom) return false;
+
+        // 2. 语义属性匹配（专治纯图标 > 箭头，如 edel-optics 等欧洲电商站）
+        const attrSelectors = [
+          'a[rel="next"]',
+          'link[rel="next"]',
+          'a[aria-label*="next" i], button[aria-label*="next" i]',
+          'a[aria-label*="suivant" i], button[aria-label*="suivant" i]',
+          'a[aria-label*="weiter" i], button[aria-label*="weiter" i]',
+          'a[aria-label*="下一页" i], button[aria-label*="下一页" i]',
+          'a[title*="next" i], button[title*="next" i]',
+          'a[title*="suivant" i], button[title*="suivant" i]',
+          '.next a, a.next, button.next, li.next > a, [class*="pagination"] [class*="next"], [class*="pager"] [class*="next"], [class*="arrow-right"], [class*="chevron-right"]'
+        ];
+        for (const sel of attrSelectors) {
+          const el = document.querySelector(sel);
+          if (!el) continue;
+          if (el.tagName === 'LINK' && el.href) {
+            location.href = el.href;
+            return 'link-next';
+          }
+          if (isVisible(el) && fire(el)) return 'attr-next';
+        }
+
+        // 3. 通用文字/符号下一页（含 › » > →）
+        for (const el of allBtns) {
+          if (!isVisible(el)) continue;
+          const txt = (el.innerText || el.textContent || '').trim().toLowerCase();
+          if (!txt || txt.length > 25) continue;
+          if (['>', '›', '»', '→'].includes(txt) || words.some(w => txt === w || txt.includes(w))) {
+            if (fire(el)) return 'text-next';
           }
         }
+
+        // 4. 高亮当前页码 + 1 兜底（例如 2 3 4 [5] 6 7 8 → 自动点 6）
+        const containers = Array.from(document.querySelectorAll('nav, ul, [class*="paginat" i], [class*="pager" i], [class*="pages" i]'));
+        for (const box of containers) {
+          const items = Array.from(box.querySelectorAll('a, button, li, span')).filter(el => {
+            if (!isVisible(el)) return false;
+            const t = (el.innerText || el.textContent || '').trim();
+            return /^\\d{1,4}$/.test(t) && el.children.length === 0;
+          });
+          if (items.length < 3) continue;
+
+          // 找出高亮/当前页码元素
+          let activeNum = null;
+          for (const el of items) {
+            const cls = (el.className + ' ' + (el.parentElement ? el.parentElement.className : '')).toLowerCase();
+            const aria = el.getAttribute('aria-current') || (el.parentElement ? el.parentElement.getAttribute('aria-current') : '');
+            const isActive = /active|current|selected/.test(cls) || aria === 'page';
+            if (isActive) { activeNum = parseInt(el.innerText.trim(), 10); break; }
+          }
+          // 若无 active 类名，尝试通过背景色突出的按钮判断当前页
+          if (activeNum === null) {
+            const bgCount = {};
+            items.forEach(el => {
+              const bg = getComputedStyle(el).backgroundColor;
+              bgCount[bg] = (bgCount[bg] || 0) + 1;
+            });
+            const unique = items.find(el => bgCount[getComputedStyle(el).backgroundColor] === 1);
+            if (unique) activeNum = parseInt(unique.innerText.trim(), 10);
+          }
+
+          if (activeNum !== null) {
+            const nextEl = items.find(el => parseInt(el.innerText.trim(), 10) === activeNum + 1);
+            if (nextEl) {
+              const clickable = nextEl.closest('a, button') || nextEl;
+              if (fire(clickable)) return 'page-' + (activeNum + 1);
+            }
+          }
+        }
+
+        // 5. 兜底：从 URL 参数中直接递增页码（例如 ?p=5 / ?page=5）
         return false;
       })();
     `);
+
+    if (clicked) {
+      lastPageClickTime = Date.now();
+      batchStatus.textContent = `已自动翻页 (${clicked})`;
+      return true;
+    }
+    return false;
   } catch {
     return false;
   }
@@ -509,14 +610,16 @@ function stopAutoScroll() {
 
 async function autoScrollTick() {
   if (!autoScrolling) return;
+  let turned = false;
   try {
     const step = getScrollStepPx();
     await webview.executeJavaScript(`window.scrollBy({ top: ${step}, behavior: "smooth" });`);
     await scanDomImages(false);
-    await tryClickLoadMore();
+    turned = await tryClickLoadMore();
   } catch {}
   if (autoScrolling) {
-    scrollTimer = setTimeout(autoScrollTick, getScrollIntervalMs());
+    const nextDelay = turned ? Math.max(2500, getScrollIntervalMs()) : getScrollIntervalMs();
+    scrollTimer = setTimeout(autoScrollTick, nextDelay);
   }
 }
 
@@ -579,7 +682,7 @@ document.getElementById('btnStartBatch').addEventListener('click', async () => {
       await wait(getScrollIntervalMs());
       await scanDomImages(false);
       const clicked = await tryClickLoadMore();
-      if (clicked) { stall = 0; await wait(Math.max(1200, getScrollIntervalMs())); continue; }
+      if (clicked) { stall = 0; await wait(Math.max(2000, getScrollIntervalMs())); continue; }
       const h = await webview.executeJavaScript('document.body.scrollHeight').catch(() => 0);
       if (h === lastHeight) { stall++; if (stall >= 3) break; } else { stall = 0; lastHeight = h; }
     }
