@@ -2,6 +2,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('api', {
   onImageDetected: (cb) => ipcRenderer.on('image-detected', (_, data) => cb(data)),
+  onExternalImages: (cb) => ipcRenderer.on('external-images', (_, data) => cb(data)),
   getDefaultDir: () => ipcRenderer.invoke('get-default-dir'),
   selectFolder: () => ipcRenderer.invoke('select-folder'),
   openFolder: (dir) => ipcRenderer.invoke('open-folder', dir),
