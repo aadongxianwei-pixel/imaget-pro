@@ -1,0 +1,32 @@
+name: Build Windows EXE
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: 获取代码
+        uses: actions/checkout@v4
+
+      - name: 安装云端 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: 安装依赖
+        run: npm install
+
+      - name: 打包 Windows 安装包 (.exe)
+        run: npx electron-builder --win --publish never
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: false
+
+      - name: 生成下载链接
+        uses: actions/upload-artifact@v4
+        with:
+          name: ImagetPro-Windows-Installer
+          path: dist/*.exe
