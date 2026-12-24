@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <title>ImagetPro v2.0</title>
+  <title>ImagetPro v2.1</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     html, body { height: 100%; }
@@ -32,7 +32,7 @@
     .browser-bar input[type="text"] { width: 165px; padding: 3px 6px; border: 1px solid #d1d5db; border-radius: 4px; font-size: 12px; }
     .batch-status { color: #4f46e5; font-weight: 600; margin-left: auto; white-space: nowrap; }
 
-    /* 右侧抓图面板（固定行高 + 分页，永不压扁） */
+    /* 右侧抓图面板（固定行高 + 分页） */
     .side-pane { width: 540px; min-height: 0; display: flex; flex-direction: column; background: #f9fafb; flex-shrink: 0; }
     .side-header { flex-shrink: 0; padding: 8px 10px; background: #fff; border-bottom: 1px solid #e5e7eb; display: flex; justify-content: space-between; align-items: center; font-size: 12px; gap: 6px; }
     .side-actions { display: flex; gap: 4px; flex-wrap: wrap; }
@@ -81,6 +81,7 @@
     .progress-bar { height: 100%; width: 0%; background: #4f46e5; transition: width .2s; }
     .status-line { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
     #statusText { font-size: 11px; color: #4b5563; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .tip { font-size: 11px; color: #6b7280; line-height: 1.5; }
 
     /* 弹窗通用 */
     .modal-mask { position: fixed; inset: 0; background: rgba(0,0,0,.45); display: none; align-items: center; justify-content: center; z-index: 100; }
@@ -92,7 +93,6 @@
     .field input[type="number"] { width: 90px; padding: 4px 6px; border: 1px solid #d1d5db; border-radius: 4px; }
     .field input[type="text"], .field select, textarea { flex: 1; padding: 6px 8px; border: 1px solid #d1d5db; border-radius: 4px; font-size: 12px; }
     textarea { min-height: 150px; resize: vertical; font-family: Consolas, monospace; }
-    .tip { font-size: 11px; color: #6b7280; line-height: 1.5; }
     .modal-actions { display: flex; justify-content: flex-end; gap: 8px; padding-top: 6px; border-top: 1px solid #f0f0f0; }
 
     #lightboxImg { max-width: 86vw; max-height: 80vh; background: #fff; border-radius: 6px; box-shadow: 0 8px 30px rgba(0,0,0,.4); }
@@ -100,7 +100,7 @@
 </head>
 <body>
   <div class="topbar">
-    <span class="brand">ImagetPro v2.0</span>
+    <span class="brand">ImagetPro v2.1</span>
     <button id="btnBack" title="后退">←</button>
     <button id="btnForward" title="前进">→</button>
     <button id="btnReload" title="刷新">↻</button>
@@ -162,6 +162,11 @@
           <span id="renamePreview" class="tip" style="max-width:130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span>
         </div>
         <div class="frow">
+          <label title="同时下载的图片数量，越大越快（建议 12~30）">并发数 <input id="dlConcurrency" type="number" min="1" max="50" value="16" style="width:52px;" /></label>
+          <label title="每下完一张后的等待间隔，0 为全速下载；限速网站可调 100~500">间隔(ms) <input id="dlDelayMs" type="number" min="0" max="10000" step="50" value="0" style="width:60px;" /></label>
+          <span class="tip">（默认 16 并发全速，支持中途点停止）</span>
+        </div>
+        <div class="frow">
           <span>路径:</span>
           <input id="saveDirInput" class="grow" type="text" readonly />
           <button id="btnChangeDir">更改</button>
@@ -169,7 +174,7 @@
         </div>
         <div id="progressWrap" class="progress-wrap"><div id="progressBar" class="progress-bar"></div></div>
         <div class="status-line">
-          <span id="statusText">就绪（支持自定义毫秒滚动、分页防卡死、批量 URL）</span>
+          <span id="statusText">就绪（支持自定义下载速度、分页防卡死、真 Chrome 导入）</span>
           <button id="btnSaveAll" class="primary">全部保存 (0)</button>
         </div>
       </div>
