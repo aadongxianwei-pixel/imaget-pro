@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>ImagetPro</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: "Microsoft YaHei", -apple-system, sans-serif; height: 100vh; display: flex; flex-direction: column; background: #f3f4f6; color: #1f2937; overflow: hidden; }
+
+    /* 顶部栏 */
+    .topbar { display: flex; gap: 6px; padding: 8px 10px; background: #fff; border-bottom: 1px solid #e5e7eb; align-items: center; }
+    .brand { font-weight: 700; color: #4f46e5; margin-right: 4px; font-size: 14px; }
+    .topbar input { flex: 1; padding: 6px 10px; border: 1px solid #d1d5db; border-radius: 6px; font-size: 13px; }
+    button { padding: 6px 12px; border: 1px solid #d1d5db; border-radius: 6px; background: #fff; cursor: pointer; font-size: 12px; color: #374151; white-space: nowrap; }
+    button:hover { background: #f3f4f6; }
+    button:disabled { opacity: .55; cursor: not-allowed; }
+    button.primary { background: #4f46e5; border-color: #4f46e5; color: #fff; }
+    button.primary:hover { background: #4338ca; }
+    button.danger { background: #dc2626; border-color: #dc2626; color: #fff; }
+    button.danger:hover { background: #b91c1c; }
+
+    /* 主体双栏 */
+    .main { flex: 1; display: flex; overflow: hidden; }
+    .browser-pane { flex: 1; display: flex; flex-direction: column; border-right: 1px solid #e5e7eb; position: relative; min-width: 400px; }
+    webview { flex: 1; width: 100%; height: 100%; background: #fff; }
+
+    /* 浏览器底部悬浮控制条 */
+    .browser-bar { position: absolute; left: 12px; right: 12px; bottom: 12px; background: rgba(255,255,255,.95); backdrop-filter: blur(6px); border: 1px solid #e5e7eb; border-radius: 10px; padding: 8px 12px; display: flex; align-items: center; gap: 10px; box-shadow: 0 6px 18px rgba(0,0,0,.12); font-size: 12px; }
+    .browser-bar label { display: flex; align-items: center; gap: 4px; cursor: pointer; }
+    .browser-bar input[type="text"] { width: 220px; padding: 4px 6px; border: 1px solid #d1d5db; border-radius: 4px; font-size: 12px; }
+    .batch-status { color: #4f46e5; font-weight: 600; flex: 1; text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+    /* 右侧抓图面板 */
+    .side-pane { width: 520px; display: flex; flex-direction: column; background: #f9fafb; }
+    .side-header { padding: 8px 10px; background: #fff; border-bottom: 1px solid #e5e7eb; display: flex; justify-content: space-between; align-items: center; font-size: 12px; gap: 6px; }
+    .side-actions { display: flex; gap: 4px; flex-wrap: wrap; }
+    .grid { flex: 1; overflow-y: auto; padding: 8px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; align-content: start; }
+
+    .card { background: #fff; border: 1px solid #e5e7eb; border-radius: 6px; overflow: hidden; display: flex; flex-direction: column; position: relative; }
+    .card.selected { border-color: #4f46e5; box-shadow: 0 0 0 1px #4f46e5; }
+    .card-check { position: absolute; top: 5px; left: 5px; width: 15px; height: 15px; cursor: pointer; z-index: 2; }
+    .card-badge { position: absolute; top: 5px; right: 5px; background: rgba(17,24,39,.72); color: #fff; font-size: 10px; padding: 1px 4px; border-radius: 3px; z-index: 2; }
+    .card-ext { position: absolute; left: 5px; top: 82px; background: rgba(79,70,229,.85); color: #fff; font-size: 9px; padding: 1px 4px; border-radius: 3px; text-transform: uppercase; }
+    .card img { width: 100%; height: 100px; object-fit: contain; background: #f3f4f6; cursor: zoom-in; }
+    .card-name { padding: 4px 6px; font-size: 11px; color: #374151; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .card-btns { display: flex; border-top: 1px solid #f0f0f0; }
+    .card-btns button { flex: 1; border: none; border-radius: 0; font-size: 11px; padding: 4px 0; }
+    .card-btns button + button { border-left: 1px solid #f0f0f0; }
+
+    /* 底部导出设置 */
+    .footer { padding: 8px 10px; background: #fff; border-top: 1px solid #e5e7eb; display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
+    .frow { display: flex; align-items: center; gap: 6px; }
+    .frow label { display: flex; align-items: center; gap: 3px; white-space: nowrap; }
+    .frow select, .frow input[type="text"], .frow input[type="number"] { padding: 4px 6px; border: 1px solid #d1d5db; border-radius: 4px; font-size: 12px; }
+    .grow { flex: 1; min-width: 0; }
+    .progress-wrap { width: 100%; height: 5px; background: #e5e7eb; border-radius: 99px; overflow: hidden; display: none; }
+    .progress-bar { height: 100%; width: 0%; background: #4f46e5; transition: width .2s; }
+    .status-line { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    #statusText { font-size: 11px; color: #4b5563; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+    /* 弹窗通用 */
+    .modal-mask { position: fixed; inset: 0; background: rgba(0,0,0,.45); display: none; align-items: center; justify-content: center; z-index: 100; }
+    .modal-mask.open { display: flex; }
+    .modal { width: 520px; max-height: 85vh; overflow-y: auto; background: #fff; border-radius: 10px; padding: 16px 18px; display: flex; flex-direction: column; gap: 11px; box-shadow: 0 12px 32px rgba(0,0,0,.25); font-size: 13px; }
+    .modal h3 { font-size: 15px; border-bottom: 1px solid #f0f0f0; padding-bottom: 8px; }
+    .field { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .field > span.lbl { width: 96px; color: #4b5563; font-size: 12px; }
+    .field input[type="number"] { width: 90px; padding: 4px 6px; border: 1px solid #d1d5db; border-radius: 4px; }
+    .field input[type="text"], .field select, textarea { flex: 1; padding: 6px 8px; border: 1px solid #d1d5db; border-radius: 4px; font-size: 12px; }
+    textarea { min-height: 150px; resize: vertical; font-family: Consolas, monospace; }
+    .tip { font-size: 11px; color: #6b7280; line-height: 1.5; }
+    .modal-actions { display: flex; justify-content: flex-end; gap: 8px; padding-top: 6px; border-top: 1px solid #f0f0f0; }
+
+    /* 大图预览灯箱 */
+    #lightboxImg { max-width: 86vw; max-height: 80vh; background: #fff; border-radius: 6px; box-shadow: 0 8px 30px rgba(0,0,0,.4); }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <span class="brand">ImagetPro</span>
+    <button id="btnBack" title="后退">←</button>
+    <button id="btnForward" title="前进">→</button>
+    <button id="btnReload" title="刷新">↻</button>
+    <input id="urlInput" type="text" placeholder="输入网址，回车前往" value="https://polar.it/collections/clip-on" />
+    <button id="btnGo" class="primary">前往</button>
+    <button id="btnOpenBatch" class="danger">批量 URL</button>
+    <button id="btnClear">清空</button>
+  </div>
+
+  <div class="main">
+    <div class="browser-pane">
+      <webview id="webview" partition="persist:browser" allowpopups src="https://polar.it/collections/clip-on"></webview>
+      <div class="browser-bar">
+        <button id="btnAutoScroll" class="primary">自动滚动</button>
+        <label><input id="chkLoadMore" type="checkbox" checked /> 自动点“加载更多”</label>
+        <input id="loadMoreWords" type="text" value="加载更多,查看更多,下一页,Load more,Show more,Mostra di più,Next" title="逗号分隔按钮关键词" />
+        <label><input id="chkUpgradeOrig" type="checkbox" checked /> 尝试升级原图</label>
+        <span id="batchStatus" class="batch-status"></span>
+      </div>
+    </div>
+
+    <div class="side-pane">
+      <div class="side-header">
+        <span>显示 <strong id="countVisible">0</strong> / <span id="countTotal">0</span></span>
+        <div class="side-actions">
+          <button id="btnSelectAll">全选</button>
+          <button id="btnInvertSel">反选</button>
+          <button id="btnOpenFilter">筛选 &amp; 排序</button>
+          <button id="btnScanNow">重新扫描</button>
+        </div>
+      </div>
+
+      <div id="grid" class="grid"></div>
+
+      <div class="footer">
+        <div class="frow">
+          <span>格式:</span>
+          <select id="outputFormat">
+            <option value="orig">保留原格式</option>
+            <option value="jpg">转换为 JPG</option>
+            <option value="png">转换为 PNG</option>
+            <option value="webp">转换为 WebP</option>
+          </select>
+          <label title="JPG/WebP 导出质量">质量 <input id="outputQuality" type="number" min="40" max="100" value="92" style="width:54px;" /></label>
+          <label><input id="chkDedupMd5" type="checkbox" checked /> MD5去重</label>
+          <label><input id="chkSubfolder" type="checkbox" checked /> 按页面建文件夹</label>
+        </div>
+        <div class="frow">
+          <span>命名:</span>
+          <input id="renameTpl" class="grow" type="text" value="{name}" placeholder="模板：{name} {index:3} {width}x{height} {domain} {title}" />
+          <span id="renamePreview" class="tip" style="max-width:130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span>
+        </div>
+        <div class="frow">
+          <span>路径:</span>
+          <input id="saveDirInput" class="grow" type="text" readonly />
+          <button id="btnChangeDir">更改</button>
+          <button id="btnOpenDir">打开</button>
+        </div>
+        <div id="progressWrap" class="progress-wrap"><div id="progressBar" class="progress-bar"></div></div>
+        <div class="status-line">
+          <span id="statusText">就绪（支持自动滚动、人机验证、批量 URL）</span>
+          <button id="btnSaveAll" class="primary">全部保存 (0)</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 筛选 & 排序弹窗 -->
+  <div id="filterModal" class="modal-mask">
+    <div class="modal">
+      <h3>筛选与排序</h3>
+      <div class="field">
+        <span class="lbl">图片格式：</span>
+        <label><input type="checkbox" class="f-ext" value="jpg" checked /> JPG</label>
+        <label><input type="checkbox" class="f-ext" value="png" checked /> PNG</label>
+        <label><input type="checkbox" class="f-ext" value="webp" checked /> WebP</label>
+        <label><input type="checkbox" class="f-ext" value="gif" checked /> GIF</label>
+        <label><input type="checkbox" class="f-ext" value="svg" checked /> SVG</label>
+        <label><input type="checkbox" class="f-ext" value="avif" checked /> AVIF</label>
+      </div>
+      <div class="field">
+        <span class="lbl">宽度 (px)：</span>
+        <input id="minW" type="number" value="0" min="0" /> ~ <input id="maxW" type="number" value="99999" min="0" />
+        <button id="btnPreset200">≥200px</button>
+        <button id="btnPreset500">≥500px</button>
+      </div>
+      <div class="field">
+        <span class="lbl">高度 (px)：</span>
+        <input id="minH" type="number" value="0" min="0" /> ~ <input id="maxH" type="number" value="99999" min="0" />
+      </div>
+      <div class="field">
+        <span class="lbl">包含关键词：</span>
+        <input id="kwInclude" type="text" placeholder="多个用逗号隔开，如 product,clip" />
+      </div>
+      <div class="field">
+        <span class="lbl">排除关键词：</span>
+        <input id="kwExclude" type="text" placeholder="如 icon,logo,avatar" />
+      </div>
+      <div class="field">
+        <span class="lbl">排序方式：</span>
+        <select id="sortBy">
+          <option value="order">抓取顺序</option>
+          <option value="areaDesc">面积从大到小</option>
+          <option value="widthDesc">宽度从大到小</option>
+          <option value="nameAsc">文件名 A→Z</option>
+        </select>
+      </div>
+      <div class="modal-actions">
+        <button id="btnResetFilter">重置</button>
+        <button id="btnCloseFilter">取消</button>
+        <button id="btnApplyFilter" class="primary">应用</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 批量 URL 弹窗 -->
+  <div id="batchModal" class="modal-mask">
+    <div class="modal">
+      <h3>批量 URL 队列抓取</h3>
+      <div class="tip">每行粘贴一个网页链接。软件会依次打开每个链接、自动滚动并点击“加载更多”，所有图片自动汇总到右侧面板（遇到人机验证时可暂停人工点击）。</div>
+      <textarea id="batchUrlsInput" placeholder="https://example.com/page-1&#10;https://example.com/page-2"></textarea>
+      <div class="field">
+        <span class="lbl">单页最多滚动：</span>
+        <input id="batchMaxSteps" type="number" value="18" min="1" max="200" /> 次
+        <span class="lbl" style="margin-left:10px;width:auto;">加载后等待：</span>
+        <input id="batchWaitSec" type="number" value="3" min="1" max="30" /> 秒
+      </div>
+      <div class="modal-actions">
+        <button id="btnCloseBatch">关闭</button>
+        <button id="btnStartBatch" class="primary">开始批量抓取</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 大图预览 -->
+  <div id="lightbox" class="modal-mask">
+    <img id="lightboxImg" src="" />
+  </div>
+
+  <script src="renderer.js"></script>
+</body>
+</html>
