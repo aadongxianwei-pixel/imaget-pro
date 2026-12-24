@@ -26,6 +26,8 @@ let scrollTimer = null;
 let autoScrolling = false;
 let batchRunning = false;
 let batchAbort = false;
+let dlRunning = false;
+let dlAbort = false;
 let statsTimer = null;
 
 let filterState = {
@@ -51,6 +53,18 @@ function getScrollIntervalMs() {
 function getScrollStepPx() {
   const v = Number(scrollStepInput.value);
   return Number.isFinite(v) && v >= 100 ? Math.min(v, 5000) : 750;
+}
+
+function getDlConcurrency() {
+  const el = document.getElementById('dlConcurrency');
+  const v = el ? Number(el.value) : 16;
+  return Number.isFinite(v) && v >= 1 ? Math.min(Math.round(v), 50) : 16;
+}
+
+function getDlDelayMs() {
+  const el = document.getElementById('dlDelayMs');
+  const v = el ? Number(el.value) : 0;
+  return Number.isFinite(v) && v >= 0 ? Math.min(Math.round(v), 10000) : 0;
 }
 
 function tryUpgradeUrl(rawUrl) {
@@ -194,7 +208,10 @@ function updateCounters() {
   const selectedCount = visible.filter(i => i.selected).length;
   document.getElementById('countTotal').textContent = imagesMap.size;
   document.getElementById('countVisible').textContent = visible.length;
-  btnSaveAll.textContent = `全部保存 (${selectedCount})`;
+  if (!dlRunning) {
+    btnSaveAll.textContent = `全部保存 (${selectedCount})`;
+    btnSaveAll.className = 'primary';
+  }
   pageInfo.textContent = `第 ${currentPage} / ${totalPages} 页（每页 ${PAGE_SIZE} 张）`;
   btnPrevPage.disabled = currentPage <= 1;
   btnNextPage.disabled = currentPage >= totalPages;
@@ -391,26 +408,31 @@ async function convertViaCanvas(uint8, srcMime, targetFmt, quality) {
   }
 }
 
+function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
+
 async function downloadBatch(items) {
-  if (!items.length) return;
+  if (!items.length || dlRunning) return;
   const batchId = 'b_' + Date.now();
   const targetFmt = document.getElementById('outputFormat').value;
   const quality = Math.min(1, Math.max(0.4, (Number(document.getElementById('outputQuality').value) || 92) / 100));
   const dedupMd5 = document.getElementById('chkDedupMd5').checked;
   const useSubfolder = document.getElementById('chkSubfolder').checked;
+  const limit = getDlConcurrency();
 
   await window.api.beginBatch(batchId);
-  btnSaveAll.disabled = true;
+  dlRunning = true;
+  dlAbort = false;
+  btnSaveAll.textContent = '停止下载';
+  btnSaveAll.className = 'danger';
   progressWrap.style.display = 'block';
   progressBar.style.width = '0%';
 
   let done = 0, dup = 0, fail = 0;
   let lastError = '';
   let cursor = 0;
-  const limit = 4;
 
   const worker = async () => {
-    while (cursor < items.length) {
+    while (cursor < items.length && !dlAbort) {
       const idx = cursor++;
       const item = items[idx];
       try {
@@ -459,15 +481,20 @@ async function downloadBatch(items) {
       const processed = done + dup + fail;
       progressBar.style.width = `${Math.round((processed / items.length) * 100)}%`;
       const errTip = lastError ? ` | 原因: ${lastError}` : '';
-      statusText.textContent = `进度 ${processed}/${items.length}（成功 ${done}，去重 ${dup}，失败 ${fail}${errTip}）`;
+      statusText.textContent = `并发 ${limit} | 进度 ${processed}/${items.length}（成功 ${done}，去重 ${dup}，失败 ${fail}${errTip}）`;
+
+      const delayMs = getDlDelayMs();
+      if (delayMs > 0 && !dlAbort) await wait(delayMs);
     }
   };
 
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
   await window.api.endBatch(batchId);
-  btnSaveAll.disabled = false;
+  dlRunning = false;
+  updateCounters();
   const errTip = lastError ? ` | 最后报错: ${lastError}` : '';
-  statusText.textContent = `完成！成功 ${done} 张，去重跳过 ${dup} 张，失败 ${fail} 张${errTip}`;
+  const tag = dlAbort ? '已停止' : '完成';
+  statusText.textContent = `${tag}！成功 ${done} 张，去重跳过 ${dup} 张，失败 ${fail} 张${errTip}`;
 }
 
 function stopAutoScroll() {
@@ -509,7 +536,6 @@ btnAutoScroll.addEventListener('click', () => {
   autoScrollTick();
 });
 
-function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
 function loadUrlAndWait(url, timeoutMs = 18000) {
   return new Promise((resolve) => {
     let done = false;
@@ -567,7 +593,6 @@ document.getElementById('btnStartBatch').addEventListener('click', async () => {
 
 window.api.onImageDetected((d) => addImage(d));
 
-// 接收真 Chrome 插件传回的图片
 window.api.onExternalImages((payload) => {
   const list = Array.isArray(payload.images) ? payload.images : [];
   const ref = payload.url || '';
@@ -622,6 +647,11 @@ document.getElementById('btnChangeDir').addEventListener('click', async () => {
 });
 document.getElementById('btnOpenDir').addEventListener('click', () => window.api.openFolder(saveDir));
 btnSaveAll.addEventListener('click', () => {
+  if (dlRunning) {
+    dlAbort = true;
+    statusText.textContent = '正在停止下载...';
+    return;
+  }
   const targets = getVisibleSorted().filter(i => i.selected);
   downloadBatch(targets);
 });
