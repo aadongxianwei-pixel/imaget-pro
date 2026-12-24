@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, session, shell, clipboard } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, session, shell, clipboard, net } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
@@ -9,6 +9,7 @@ app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled');
 const chromeVer = process.versions.chrome || '126.0.0.0';
 const majorVer = chromeVer.split('.')[0];
 const CLEAN_UA = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeVer} Safari/537.36`;
+const IMG_ACCEPT = 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8';
 app.userAgentFallback = CLEAN_UA;
 
 const PARTITION = 'persist:browser';
@@ -25,12 +26,13 @@ function getBatchState(batchId) {
   return batchStates.get(batchId);
 }
 
-function sanitizeName(name) {
+function sanitizeName(name, maxLen = 80) {
   return String(name || 'file')
-    .replace(/[<>:"/\\|?*\x00-\x1F]/g, '_')
-    .replace(/\.+$/g, '')
+    .replace(/[<>:"/\\|?*\x00-\x1F®™©•]/g, '_')
+    .replace(/\s+/g, ' ')
+    .replace(/[. ]+$/g, '')
     .trim()
-    .slice(0, 120) || 'image';
+    .slice(0, maxLen) || 'image';
 }
 
 function inferExt(url, mime) {
@@ -57,7 +59,6 @@ function setHeaderCaseInsensitive(headers, targetKey, value) {
   headers[targetKey] = value;
 }
 
-// 仅监听本机 127.0.0.1，用于接收配套 Chrome 插件传回的图片
 function startLocalBridge() {
   const server = http.createServer((req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
@@ -206,73 +207,113 @@ ipcMain.handle('end-batch', (_, batchId) => {
   return true;
 });
 
-ipcMain.handle('fetch-image-raw', async (_, { url, fallbackUrl, referer, batchId, dedupMd5 }) => {
-  const tryUrls = fallbackUrl && fallbackUrl !== url ? [url, fallbackUrl] : [url];
-  let lastErr = 'Unknown error';
+// 3重兜底下载：带Referer → defaultSession无Referer → net.fetch无Referer
+async function fetchWithStrategies(target, referer) {
+  const strategies = [
+    () => browserSession.fetch(target, {
+      headers: {
+        'User-Agent': CLEAN_UA,
+        'Accept': IMG_ACCEPT,
+        'Referer': referer || target
+      }
+    }),
+    () => session.defaultSession.fetch(target, {
+      headers: {
+        'User-Agent': CLEAN_UA,
+        'Accept': IMG_ACCEPT
+      },
+      referrerPolicy: 'no-referrer'
+    }),
+    () => net.fetch(target, {
+      headers: {
+        'User-Agent': CLEAN_UA,
+        'Accept': IMG_ACCEPT
+      },
+      bypassCustomProtocolHandlers: true
+    })
+  ];
 
-  for (const target of tryUrls) {
+  let lastErr = 'Unknown error';
+  for (const run of strategies) {
     try {
-      const resp = await browserSession.fetch(target, {
-        headers: {
-          'User-Agent': CLEAN_UA,
-          'Referer': referer || target
-        }
-      });
+      const resp = await run();
       if (!resp.ok) {
         lastErr = `HTTP ${resp.status}`;
         continue;
       }
       const mime = (resp.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
-      if (mime && !mime.startsWith('image/') && mime !== 'application/octet-stream') {
-        lastErr = `Not image: ${mime}`;
+      const buf = Buffer.from(await resp.arrayBuffer());
+      if (buf.length === 0) {
+        lastErr = 'Empty body';
         continue;
       }
-
-      const buf = Buffer.from(await resp.arrayBuffer());
-      const hash = crypto.createHash('md5').update(buf).digest('hex');
-
-      if (dedupMd5 && batchId) {
-        const st = getBatchState(batchId);
-        if (st.hashes.has(hash)) {
-          return { ok: true, duplicate: true, hash };
-        }
-        st.hashes.add(hash);
+      if (mime && mime.includes('text/html')) {
+        lastErr = `Got HTML instead of image`;
+        continue;
       }
-
-      return {
-        ok: true,
-        duplicate: false,
-        buffer: buf,
-        mime,
-        ext: inferExt(target, mime),
-        hash,
-        finalUrl: target
-      };
+      return { ok: true, buf, mime, finalUrl: target };
     } catch (err) {
-      lastErr = err.message;
+      lastErr = err.message || String(err);
     }
+  }
+  return { ok: false, error: lastErr };
+}
+
+ipcMain.handle('fetch-image-raw', async (_, { url, fallbackUrl, referer, batchId, dedupMd5 }) => {
+  const tryUrls = fallbackUrl && fallbackUrl !== url ? [url, fallbackUrl] : [url];
+  let lastErr = 'Unknown error';
+
+  for (const target of tryUrls) {
+    const res = await fetchWithStrategies(target, referer);
+    if (!res.ok) {
+      lastErr = res.error;
+      continue;
+    }
+
+    const hash = crypto.createHash('md5').update(res.buf).digest('hex');
+    if (dedupMd5 && batchId) {
+      const st = getBatchState(batchId);
+      if (st.hashes.has(hash)) {
+        return { ok: true, duplicate: true, hash };
+      }
+      st.hashes.add(hash);
+    }
+
+    return {
+      ok: true,
+      duplicate: false,
+      buffer: res.buf,
+      mime: res.mime,
+      ext: inferExt(res.finalUrl, res.mime),
+      hash,
+      finalUrl: res.finalUrl
+    };
   }
   return { ok: false, error: lastErr };
 });
 
 ipcMain.handle('save-image-file', async (_, { batchId, buffer, saveDir, subfolder, filename, ext }) => {
-  const targetDir = subfolder ? path.join(saveDir, sanitizeName(subfolder)) : saveDir;
-  await fs.promises.mkdir(targetDir, { recursive: true });
+  try {
+    const targetDir = subfolder ? path.join(saveDir, sanitizeName(subfolder, 50)) : saveDir;
+    await fs.promises.mkdir(targetDir, { recursive: true });
 
-  const st = batchId ? getBatchState(batchId) : { usedNames: new Set() };
-  const safeBase = sanitizeName(filename);
-  const safeExt = (ext || 'jpg').replace(/[^a-z0-9]/gi, '').toLowerCase() || 'jpg';
+    const st = batchId ? getBatchState(batchId) : { usedNames: new Set() };
+    const safeBase = sanitizeName(filename, 80);
+    const safeExt = (ext || 'jpg').replace(/[^a-z0-9]/gi, '').toLowerCase() || 'jpg';
 
-  let finalName = `${safeBase}.${safeExt}`;
-  let idx = 1;
-  while (st.usedNames.has(finalName.toLowerCase()) || fs.existsSync(path.join(targetDir, finalName))) {
-    finalName = `${safeBase}_${idx++}.${safeExt}`;
+    let finalName = `${safeBase}.${safeExt}`;
+    let idx = 1;
+    while (st.usedNames.has(finalName.toLowerCase()) || fs.existsSync(path.join(targetDir, finalName))) {
+      finalName = `${safeBase}_${idx++}.${safeExt}`;
+    }
+    st.usedNames.add(finalName.toLowerCase());
+
+    const fullPath = path.join(targetDir, finalName);
+    await fs.promises.writeFile(fullPath, Buffer.from(buffer));
+    return { ok: true, path: fullPath };
+  } catch (err) {
+    return { ok: false, error: err.message || String(err) };
   }
-  st.usedNames.add(finalName.toLowerCase());
-
-  const fullPath = path.join(targetDir, finalName);
-  await fs.promises.writeFile(fullPath, Buffer.from(buffer));
-  return { ok: true, path: fullPath };
 });
 
 app.whenReady().then(createWindow);
