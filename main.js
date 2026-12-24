@@ -2,17 +2,17 @@ const { app, BrowserWindow, ipcMain, dialog, session, shell, clipboard } = requi
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
+const http = require('http');
 
-// 隐藏自动化特征（让 navigator.webdriver 为 false）
 app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled');
 
-// 构造与当前 Electron 内置 Chromium 版本完全一致的真实 Chrome User-Agent
 const chromeVer = process.versions.chrome || '126.0.0.0';
 const majorVer = chromeVer.split('.')[0];
 const CLEAN_UA = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeVer} Safari/537.36`;
 app.userAgentFallback = CLEAN_UA;
 
 const PARTITION = 'persist:browser';
+const BRIDGE_PORT = 17890;
 let mainWindow;
 let browserSession;
 
@@ -57,7 +57,62 @@ function setHeaderCaseInsensitive(headers, targetKey, value) {
   headers[targetKey] = value;
 }
 
-// 确保所有 webview 都使用真实 Chrome User-Agent
+// 仅监听本机 127.0.0.1，用于接收配套 Chrome 插件传回的图片
+function startLocalBridge() {
+  const server = http.createServer((req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    if (req.method === 'GET' && req.url === '/ping') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, app: 'ImagetPro' }));
+      return;
+    }
+
+    if (req.method === 'POST' && req.url === '/push-images') {
+      const chunks = [];
+      let total = 0;
+      const MAX_BYTES = 20 * 1024 * 1024;
+      req.on('data', (chunk) => {
+        total += chunk.length;
+        if (total <= MAX_BYTES) chunks.push(chunk);
+      });
+      req.on('end', () => {
+        try {
+          const payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          const count = Array.isArray(payload.images) ? payload.images.length : 0;
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('external-images', payload);
+            if (mainWindow.isMinimized()) mainWindow.restore();
+            mainWindow.focus();
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, received: count }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
+      });
+      return;
+    }
+
+    res.writeHead(404);
+    res.end('Not Found');
+  });
+
+  server.on('error', (err) => {
+    console.warn('Bridge port unavailable:', err.message);
+  });
+  server.listen(BRIDGE_PORT, '127.0.0.1');
+}
+
 app.on('web-contents-created', (_, contents) => {
   contents.setUserAgent(CLEAN_UA);
 });
@@ -66,11 +121,9 @@ function createWindow() {
   browserSession = session.fromPartition(PARTITION);
   browserSession.setUserAgent(CLEAN_UA, 'zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7');
 
-  // 清洗所有发出请求头中的 Electron 标识（防止被反爬盾识别）
   browserSession.webRequest.onBeforeSendHeaders({ urls: ['<all_urls>'] }, (details, callback) => {
     const reqHeaders = { ...details.requestHeaders };
     setHeaderCaseInsensitive(reqHeaders, 'User-Agent', CLEAN_UA);
-
     for (const k of Object.keys(reqHeaders)) {
       const lk = k.toLowerCase();
       if (lk === 'sec-ch-ua' || lk === 'sec-ch-ua-full-version-list') {
@@ -83,7 +136,6 @@ function createWindow() {
     callback({ requestHeaders: reqHeaders });
   });
 
-  // 通道 A：网络拦截嗅探图片
   browserSession.webRequest.onCompleted({ urls: ['<all_urls>'] }, (details) => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
     if (details.statusCode < 200 || details.statusCode >= 300) return;
@@ -120,6 +172,7 @@ function createWindow() {
   });
 
   mainWindow.loadFile('index.html');
+  startLocalBridge();
 }
 
 ipcMain.handle('get-default-dir', () => path.join(app.getPath('downloads'), 'ImagetPro'));
@@ -153,7 +206,6 @@ ipcMain.handle('end-batch', (_, batchId) => {
   return true;
 });
 
-// 拉取原图（携带真实 Chrome UA + Cookie + Referer）
 ipcMain.handle('fetch-image-raw', async (_, { url, fallbackUrl, referer, batchId, dedupMd5 }) => {
   const tryUrls = fallbackUrl && fallbackUrl !== url ? [url, fallbackUrl] : [url];
   let lastErr = 'Unknown error';
@@ -203,7 +255,6 @@ ipcMain.handle('fetch-image-raw', async (_, { url, fallbackUrl, referer, batchId
   return { ok: false, error: lastErr };
 });
 
-// 写入磁盘（自动创建子文件夹、自动防重名）
 ipcMain.handle('save-image-file', async (_, { batchId, buffer, saveDir, subfolder, filename, ext }) => {
   const targetDir = subfolder ? path.join(saveDir, sanitizeName(subfolder)) : saveDir;
   await fs.promises.mkdir(targetDir, { recursive: true });
