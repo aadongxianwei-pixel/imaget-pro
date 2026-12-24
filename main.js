@@ -3,11 +3,19 @@ const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 
+// 隐藏自动化特征（让 navigator.webdriver 为 false）
+app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled');
+
+// 构造与当前 Electron 内置 Chromium 版本完全一致的真实 Chrome User-Agent
+const chromeVer = process.versions.chrome || '126.0.0.0';
+const majorVer = chromeVer.split('.')[0];
+const CLEAN_UA = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeVer} Safari/537.36`;
+app.userAgentFallback = CLEAN_UA;
+
 const PARTITION = 'persist:browser';
 let mainWindow;
 let browserSession;
 
-// 按批次记录 MD5 与文件名，避免重名和内容重复
 const batchStates = new Map();
 
 function getBatchState(batchId) {
@@ -41,8 +49,39 @@ function inferExt(url, mime) {
   return m ? m[1].toLowerCase().replace('jpeg', 'jpg') : 'jpg';
 }
 
+function setHeaderCaseInsensitive(headers, targetKey, value) {
+  const lower = targetKey.toLowerCase();
+  for (const k of Object.keys(headers)) {
+    if (k.toLowerCase() === lower) delete headers[k];
+  }
+  headers[targetKey] = value;
+}
+
+// 确保所有 webview 都使用真实 Chrome User-Agent
+app.on('web-contents-created', (_, contents) => {
+  contents.setUserAgent(CLEAN_UA);
+});
+
 function createWindow() {
   browserSession = session.fromPartition(PARTITION);
+  browserSession.setUserAgent(CLEAN_UA, 'zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7');
+
+  // 清洗所有发出请求头中的 Electron 标识（防止被反爬盾识别）
+  browserSession.webRequest.onBeforeSendHeaders({ urls: ['<all_urls>'] }, (details, callback) => {
+    const reqHeaders = { ...details.requestHeaders };
+    setHeaderCaseInsensitive(reqHeaders, 'User-Agent', CLEAN_UA);
+
+    for (const k of Object.keys(reqHeaders)) {
+      const lk = k.toLowerCase();
+      if (lk === 'sec-ch-ua' || lk === 'sec-ch-ua-full-version-list') {
+        const val = String(reqHeaders[k] || '');
+        if (/electron|imaget/i.test(val)) {
+          reqHeaders[k] = `"Chromium";v="${majorVer}", "Not/A)Brand";v="8", "Google Chrome";v="${majorVer}"`;
+        }
+      }
+    }
+    callback({ requestHeaders: reqHeaders });
+  });
 
   // 通道 A：网络拦截嗅探图片
   browserSession.webRequest.onCompleted({ urls: ['<all_urls>'] }, (details) => {
@@ -114,7 +153,7 @@ ipcMain.handle('end-batch', (_, batchId) => {
   return true;
 });
 
-// 拉取原图（携带 Cookie 和 Referer，升级图失败时自动回退原 URL）
+// 拉取原图（携带真实 Chrome UA + Cookie + Referer）
 ipcMain.handle('fetch-image-raw', async (_, { url, fallbackUrl, referer, batchId, dedupMd5 }) => {
   const tryUrls = fallbackUrl && fallbackUrl !== url ? [url, fallbackUrl] : [url];
   let lastErr = 'Unknown error';
@@ -122,7 +161,10 @@ ipcMain.handle('fetch-image-raw', async (_, { url, fallbackUrl, referer, batchId
   for (const target of tryUrls) {
     try {
       const resp = await browserSession.fetch(target, {
-        headers: { Referer: referer || target }
+        headers: {
+          'User-Agent': CLEAN_UA,
+          'Referer': referer || target
+        }
       });
       if (!resp.ok) {
         lastErr = `HTTP ${resp.status}`;
