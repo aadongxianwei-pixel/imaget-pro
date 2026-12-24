@@ -18,6 +18,8 @@ let mainWindow;
 let browserSession;
 
 const batchStates = new Map();
+// 记住每个域名成功的下载通道，避免每张图重复试错浪费时间
+const domainStrategyCache = new Map();
 
 function getBatchState(batchId) {
   if (!batchStates.has(batchId)) {
@@ -207,8 +209,11 @@ ipcMain.handle('end-batch', (_, batchId) => {
   return true;
 });
 
-// 3重兜底下载：带Referer → defaultSession无Referer → net.fetch无Referer
+// 优先走该域名上次成功的通道，彻底省掉重复 403 等待
 async function fetchWithStrategies(target, referer) {
+  let host = '';
+  try { host = new URL(target).hostname; } catch {}
+
   const strategies = [
     () => browserSession.fetch(target, {
       headers: {
@@ -233,10 +238,13 @@ async function fetchWithStrategies(target, referer) {
     })
   ];
 
+  const preferred = host && domainStrategyCache.has(host) ? domainStrategyCache.get(host) : 0;
+  const order = [preferred, ...[0, 1, 2].filter(i => i !== preferred)];
+
   let lastErr = 'Unknown error';
-  for (const run of strategies) {
+  for (const idx of order) {
     try {
-      const resp = await run();
+      const resp = await strategies[idx]();
       if (!resp.ok) {
         lastErr = `HTTP ${resp.status}`;
         continue;
@@ -248,9 +256,10 @@ async function fetchWithStrategies(target, referer) {
         continue;
       }
       if (mime && mime.includes('text/html')) {
-        lastErr = `Got HTML instead of image`;
+        lastErr = 'Got HTML instead of image';
         continue;
       }
+      if (host) domainStrategyCache.set(host, idx);
       return { ok: true, buf, mime, finalUrl: target };
     } catch (err) {
       lastErr = err.message || String(err);
