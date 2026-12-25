@@ -2,13 +2,12 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <title>ImagetPro v2.2</title>
+  <title>ImagetPro v2.3</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     html, body { height: 100%; }
     body { font-family: "Microsoft YaHei", -apple-system, sans-serif; height: 100vh; display: flex; flex-direction: column; background: #f3f4f6; color: #1f2937; overflow: hidden; }
 
-    /* 顶部栏（窄窗口自动换行） */
     .topbar { flex-shrink: 0; display: flex; gap: 6px; padding: 8px 10px; background: #fff; border-bottom: 1px solid #e5e7eb; align-items: center; flex-wrap: wrap; }
     .brand { font-weight: 700; color: #4f46e5; margin-right: 4px; font-size: 13px; white-space: nowrap; }
     .topbar input { flex: 1; min-width: 120px; padding: 6px 10px; border: 1px solid #d1d5db; border-radius: 6px; font-size: 13px; }
@@ -19,20 +18,19 @@
     button.primary:hover { background: #4338ca; }
     button.danger { background: #dc2626; border-color: #dc2626; color: #fff; }
     button.danger:hover { background: #b91c1c; }
+    button.pick { background: #f59e0b; border-color: #f59e0b; color: #fff; font-weight: 600; }
+    button.pick:hover { background: #d97706; }
 
-    /* 主体双栏（支持任意缩放） */
     .main { flex: 1; min-height: 0; min-width: 0; display: flex; overflow: hidden; position: relative; }
     .browser-pane { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; position: relative; }
     webview { flex: 1; width: 100%; height: 100%; background: #fff; }
 
-    /* 浏览器底部悬浮控制条 */
     .browser-bar { position: absolute; left: 8px; right: 8px; bottom: 8px; background: rgba(255,255,255,.96); backdrop-filter: blur(6px); border: 1px solid #d1d5db; border-radius: 10px; padding: 6px 9px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; box-shadow: 0 6px 18px rgba(0,0,0,.14); font-size: 12px; z-index: 10; }
     .browser-bar label { display: flex; align-items: center; gap: 4px; cursor: pointer; white-space: nowrap; }
     .browser-bar input[type="number"] { width: 64px; padding: 3px 5px; border: 1px solid #d1d5db; border-radius: 4px; font-size: 12px; }
-    .browser-bar input[type="text"] { width: 150px; padding: 3px 6px; border: 1px solid #d1d5db; border-radius: 4px; font-size: 12px; }
-    .batch-status { color: #4f46e5; font-weight: 600; margin-left: auto; white-space: nowrap; }
+    .browser-bar input[type="text"] { width: 140px; padding: 3px 6px; border: 1px solid #d1d5db; border-radius: 4px; font-size: 12px; }
+    .batch-status { color: #059669; font-weight: 600; margin-left: auto; white-space: nowrap; }
 
-    /* 中间分隔条 + 侧拉隐藏按钮 */
     .splitter {
       width: 10px;
       flex-shrink: 0;
@@ -70,7 +68,6 @@
     #sideToggleBtn:hover { background: #4338ca; }
     .splitter.is-collapsed #sideToggleBtn { left: auto; right: 2px; transform: translateY(-50%); border-radius: 8px 0 0 8px; }
 
-    /* 右侧抓图面板（可隐藏 + 可拖宽 + 自适应列数） */
     .side-pane { width: 540px; min-width: 220px; max-width: 85vw; min-height: 0; display: flex; flex-direction: column; background: #f9fafb; flex-shrink: 0; }
     .side-pane.collapsed { display: none !important; }
     .side-header { flex-shrink: 0; padding: 8px 10px; background: #fff; border-bottom: 1px solid #e5e7eb; display: flex; justify-content: space-between; align-items: center; font-size: 12px; gap: 6px; flex-wrap: wrap; }
@@ -107,10 +104,8 @@
     .card-btns button { flex: 1; border: none; border-radius: 0; font-size: 11px; padding: 0; height: 26px; line-height: 26px; }
     .card-btns button + button { border-left: 1px solid #f0f0f0; }
 
-    /* 分页栏 */
     .pager { flex-shrink: 0; padding: 5px 10px; background: #fff; border-top: 1px solid #e5e7eb; display: flex; align-items: center; justify-content: center; gap: 8px; flex-wrap: wrap; font-size: 12px; color: #4b5563; }
 
-    /* 底部导出设置（窄侧栏自动换行） */
     .footer { flex-shrink: 0; padding: 8px 10px; background: #fff; border-top: 1px solid #e5e7eb; display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
     .frow { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
     .frow label { display: flex; align-items: center; gap: 3px; white-space: nowrap; }
@@ -122,7 +117,6 @@
     #statusText { font-size: 11px; color: #4b5563; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 100px; }
     .tip { font-size: 11px; color: #6b7280; line-height: 1.5; }
 
-    /* 弹窗通用 */
     .modal-mask { position: fixed; inset: 0; background: rgba(0,0,0,.45); display: none; align-items: center; justify-content: center; z-index: 100; }
     .modal-mask.open { display: flex; }
     .modal { width: min(520px, 92vw); max-height: 85vh; overflow-y: auto; background: #fff; border-radius: 10px; padding: 16px 18px; display: flex; flex-direction: column; gap: 11px; box-shadow: 0 12px 32px rgba(0,0,0,.25); font-size: 13px; }
@@ -139,7 +133,7 @@
 </head>
 <body>
   <div class="topbar">
-    <span class="brand">ImagetPro v2.2</span>
+    <span class="brand">ImagetPro v2.3</span>
     <button id="btnBack" title="后退">←</button>
     <button id="btnForward" title="前进">→</button>
     <button id="btnReload" title="刷新">↻</button>
@@ -154,6 +148,8 @@
       <webview id="webview" partition="persist:browser" allowpopups src="https://polar.it/collections/clip-on"></webview>
       <div class="browser-bar">
         <button id="btnAutoScroll" class="primary">自动滚动</button>
+        <button id="btnPickNext" class="pick" title="点击后去点网页上的“下一页 / >”按钮，永久记住">指定翻页按钮</button>
+        <button id="btnClearPickNext" title="清除当前网站的自定义翻页按钮">清除指定</button>
         <label title="每次向下滚动的等待间隔（毫秒），1000ms=1秒">间隔(ms) <input id="scrollIntervalMs" type="number" value="1800" min="100" max="60000" step="100" /></label>
         <label title="每次向下滚动的像素距离">步长(px) <input id="scrollStepPx" type="number" value="750" min="100" max="5000" step="50" /></label>
         <label><input id="chkLoadMore" type="checkbox" checked /> 点“加载更多”</label>
@@ -163,7 +159,6 @@
       </div>
     </div>
 
-    <!-- 中间可拖动分隔条 + 侧拉隐藏键 -->
     <div id="splitter" class="splitter" title="左右拖动调整侧栏宽度">
       <button id="sideToggleBtn" title="隐藏 / 显示缩略图侧边栏">›</button>
     </div>
@@ -218,14 +213,13 @@
         </div>
         <div id="progressWrap" class="progress-wrap"><div id="progressBar" class="progress-bar"></div></div>
         <div class="status-line">
-          <span id="statusText">就绪（支持侧栏隐藏/拖宽、窗口任意缩放、真 Chrome 导入）</span>
+          <span id="statusText">就绪（支持指定翻页按钮、侧栏隐藏/拖宽、窗口任意缩放）</span>
           <button id="btnSaveAll" class="primary">全部保存 (0)</button>
         </div>
       </div>
     </div>
   </div>
 
-  <!-- 筛选 & 排序弹窗 -->
   <div id="filterModal" class="modal-mask">
     <div class="modal">
       <h3>筛选与排序</h3>
@@ -273,11 +267,10 @@
     </div>
   </div>
 
-  <!-- 批量 URL 弹窗 -->
   <div id="batchModal" class="modal-mask">
     <div class="modal">
       <h3>批量 URL 队列抓取</h3>
-      <div class="tip">每行粘贴一个网页链接。软件会使用当前设置的「间隔(ms)」和「步长(px)」依次滚动抓取。</div>
+      <div class="tip">每行粘贴一个网页链接。软件会使用当前设置的「间隔(ms)」「步长(px)」及已指定的翻页按钮依次滚动抓取。</div>
       <textarea id="batchUrlsInput" placeholder="https://example.com/page-1&#10;https://example.com/page-2"></textarea>
       <div class="field">
         <span class="lbl">单页最多滚动：</span>
@@ -298,7 +291,6 @@
 
   <script src="renderer.js"></script>
   <script>
-    // 侧拉键隐藏/展开 + 左右拖动调整侧栏宽度
     (() => {
       const sidePane = document.getElementById('sidePane');
       const splitter = document.getElementById('splitter');
