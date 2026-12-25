@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <title>ImagetPro v2.3</title>
+  <title>ImagetPro v2.4</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     html, body { height: 100%; }
@@ -70,8 +70,10 @@
 
     .side-pane { width: 540px; min-width: 220px; max-width: 85vw; min-height: 0; display: flex; flex-direction: column; background: #f9fafb; flex-shrink: 0; }
     .side-pane.collapsed { display: none !important; }
-    .side-header { flex-shrink: 0; padding: 8px 10px; background: #fff; border-bottom: 1px solid #e5e7eb; display: flex; justify-content: space-between; align-items: center; font-size: 12px; gap: 6px; flex-wrap: wrap; }
+    .side-header { flex-shrink: 0; padding: 7px 10px; background: #fff; border-bottom: 1px solid #e5e7eb; display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
+    .side-row { display: flex; justify-content: space-between; align-items: center; gap: 6px; flex-wrap: wrap; }
     .side-actions { display: flex; gap: 4px; flex-wrap: wrap; }
+    #sourceFilter { flex: 1; min-width: 140px; padding: 4px 6px; border: 1px solid #c7d2fe; border-radius: 5px; font-size: 12px; background: #eef2ff; color: #312e81; font-weight: 600; }
 
     .grid {
       flex: 1;
@@ -133,7 +135,7 @@
 </head>
 <body>
   <div class="topbar">
-    <span class="brand">ImagetPro v2.3</span>
+    <span class="brand">ImagetPro v2.4</span>
     <button id="btnBack" title="后退">←</button>
     <button id="btnForward" title="前进">→</button>
     <button id="btnReload" title="刷新">↻</button>
@@ -165,12 +167,20 @@
 
     <div id="sidePane" class="side-pane">
       <div class="side-header">
-        <span>显示 <strong id="countVisible">0</strong> / <span id="countTotal">0</span></span>
-        <div class="side-actions">
-          <button id="btnSelectAll">全选</button>
-          <button id="btnInvertSel">反选</button>
-          <button id="btnOpenFilter">筛选 &amp; 排序</button>
-          <button id="btnScanNow">重新扫描</button>
+        <div class="side-row">
+          <span>显示 <strong id="countVisible">0</strong> / <span id="countTotal">0</span></span>
+          <div class="side-actions">
+            <button id="btnSelectAll">全选</button>
+            <button id="btnInvertSel">反选</button>
+            <button id="btnOpenFilter">筛选 &amp; 排序</button>
+            <button id="btnScanNow">重新扫描</button>
+          </div>
+        </div>
+        <div class="side-row">
+          <span>来源页面:</span>
+          <select id="sourceFilter">
+            <option value="all">全部来源页面</option>
+          </select>
         </div>
       </div>
 
@@ -178,7 +188,7 @@
 
       <div class="pager">
         <button id="btnPrevPage">上一页</button>
-        <span id="pageInfo">第 1 / 1 页（每页 60 张）</span>
+        <span id="pageInfo">列表显示：第 1 / 1 页（每页 60 张）</span>
         <button id="btnNextPage">下一页</button>
       </div>
 
@@ -203,7 +213,7 @@
         <div class="frow">
           <label title="同时下载的图片数量，越大越快（建议 12~30）">并发数 <input id="dlConcurrency" type="number" min="1" max="50" value="16" style="width:52px;" /></label>
           <label title="每下完一张后的等待间隔，0 为全速下载；限速网站可调 100~500">间隔(ms) <input id="dlDelayMs" type="number" min="0" max="10000" step="50" value="0" style="width:60px;" /></label>
-          <span class="tip">（默认 16 并发全速，支持中途点停止）</span>
+          <span class="tip">（按来源页面分组，绝不混杂）</span>
         </div>
         <div class="frow">
           <span>路径:</span>
@@ -213,7 +223,7 @@
         </div>
         <div id="progressWrap" class="progress-wrap"><div id="progressBar" class="progress-bar"></div></div>
         <div class="status-line">
-          <span id="statusText">就绪（支持指定翻页按钮、侧栏隐藏/拖宽、窗口任意缩放）</span>
+          <span id="statusText">就绪（每个页面提取的图片已严格对应分组）</span>
           <button id="btnSaveAll" class="primary">全部保存 (0)</button>
         </div>
       </div>
