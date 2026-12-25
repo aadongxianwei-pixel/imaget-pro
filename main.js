@@ -18,7 +18,6 @@ let mainWindow;
 let browserSession;
 
 const batchStates = new Map();
-// 记住每个域名成功的下载通道，避免每张图重复试错浪费时间
 const domainStrategyCache = new Map();
 
 function getBatchState(batchId) {
@@ -164,8 +163,10 @@ function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1480,
     height: 900,
-    minWidth: 1100,
-    minHeight: 700,
+    minWidth: 320,
+    minHeight: 260,
+    resizable: true,
+    maximizable: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       webviewTag: true,
@@ -209,7 +210,6 @@ ipcMain.handle('end-batch', (_, batchId) => {
   return true;
 });
 
-// 优先走该域名上次成功的通道，彻底省掉重复 403 等待
 async function fetchWithStrategies(target, referer) {
   let host = '';
   try { host = new URL(target).hostname; } catch {}
