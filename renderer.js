@@ -17,6 +17,7 @@ const btnPrevPage = document.getElementById('btnPrevPage');
 const btnNextPage = document.getElementById('btnNextPage');
 
 const PAGE_SIZE = 60;
+const SELECTOR_STORE_KEY = 'ipCustomNextSelectors';
 const imagesMap = new Map();
 const renderedKeys = new Set();
 let currentPage = 1;
@@ -30,6 +31,26 @@ let dlRunning = false;
 let dlAbort = false;
 let statsTimer = null;
 let lastPageClickTime = 0;
+
+// 读取永久保存的自定义翻页按钮（按域名存储）
+let customNextSelectors = {};
+try {
+  customNextSelectors = JSON.parse(localStorage.getItem(SELECTOR_STORE_KEY) || '{}') || {};
+} catch {
+  customNextSelectors = {};
+}
+function saveCustomSelectors() {
+  try { localStorage.setItem(SELECTOR_STORE_KEY, JSON.stringify(customNextSelectors)); } catch {}
+}
+function getCurrentHost() {
+  try { return new URL(webview.getURL()).hostname; } catch { return ''; }
+}
+function updatePickStatus() {
+  const host = getCurrentHost();
+  if (host && customNextSelectors[host]) {
+    batchStatus.textContent = `已记住 ${host} 翻页按钮`;
+  }
+}
 
 let filterState = {
   exts: new Set(['jpg', 'png', 'webp', 'gif', 'svg', 'avif']),
@@ -306,6 +327,7 @@ async function scanDomImages(includeBg = false) {
         const toAbs = (u) => { try { return new URL(u, location.href).href; } catch { return ''; } };
 
         document.querySelectorAll('img').forEach(img => {
+          if (img.loading === 'lazy') img.loading = 'eager';
           const raw = bestSrcset(img.getAttribute('srcset'))
             || img.currentSrc
             || img.getAttribute('data-src')
@@ -343,11 +365,126 @@ async function scanDomImages(includeBg = false) {
   } catch {}
 }
 
-// 强力通用翻页引擎：支持纯图标 >、长页脚、React/Vue 乱码类名、数字序列页码+1
+// 接收内置网页里“指定翻页按钮”选出的选择器
+webview.addEventListener('console-message', (e) => {
+  const msg = e.message || '';
+  if (msg.startsWith('__IP_PICKED__:')) {
+    try {
+      const data = JSON.parse(msg.slice('__IP_PICKED__:'.length));
+      if (data && data.host && data.selector) {
+        customNextSelectors[data.host] = data.selector;
+        saveCustomSelectors();
+        batchStatus.textContent = `已记住 ${data.host} 翻页按钮`;
+        statusText.textContent = `已记住翻页按钮：${data.selector}`;
+      }
+    } catch {}
+  } else if (msg === '__IP_PICK_CANCEL__') {
+    batchStatus.textContent = '已取消选择翻页按钮';
+  }
+});
+
+// 点选模式：在左侧内置网页中红框高亮，点一下“下一页 / >”即可记住
+document.getElementById('btnPickNext').addEventListener('click', async () => {
+  stopAutoScroll();
+  batchStatus.textContent = '请点击左侧网页上的“下一页 / >”（按 Esc 取消）';
+  try {
+    await webview.executeJavaScript(`
+      (() => {
+        if (window.__ipPickerCleanup) window.__ipPickerCleanup();
+        let hovered = null, prevOutline = '';
+        const toast = document.createElement('div');
+        toast.textContent = '请点击网页上的“下一页 / >”按钮（按 Esc 取消）';
+        toast.style.cssText = 'position:fixed;top:16px;left:50%;transform:translateX(-50%);background:#059669;color:#fff;padding:10px 20px;border-radius:8px;font-size:14px;font-weight:600;z-index:2147483647;box-shadow:0 6px 20px rgba(0,0,0,.3);';
+        document.body.appendChild(toast);
+
+        const buildSelector = (el) => {
+          const target = el.closest('a, button, [role="button"]') || el;
+          if (target.id) return '#' + CSS.escape(target.id);
+          if (target.getAttribute('rel') === 'next') return target.tagName.toLowerCase() + '[rel="next"]';
+          const aria = target.getAttribute('aria-label');
+          if (aria) return target.tagName.toLowerCase() + '[aria-label="' + CSS.escape(aria) + '"]';
+          const testId = target.getAttribute('data-testid');
+          if (testId) return '[data-testid="' + CSS.escape(testId) + '"]';
+          const parts = [];
+          let cur = target, depth = 0;
+          while (cur && cur.nodeType === 1 && cur !== document.body && depth < 6) {
+            if (cur.id) { parts.unshift('#' + CSS.escape(cur.id)); break; }
+            const tag = cur.tagName.toLowerCase();
+            const parent = cur.parentElement;
+            if (parent) {
+              const same = Array.from(parent.children).filter(c => c.tagName === cur.tagName);
+              parts.unshift(same.length > 1 ? tag + ':nth-of-type(' + (same.indexOf(cur) + 1) + ')' : tag);
+            } else {
+              parts.unshift(tag);
+            }
+            cur = parent;
+            depth++;
+          }
+          return parts.join(' > ');
+        };
+
+        const cleanup = () => {
+          if (hovered) hovered.style.outline = prevOutline;
+          toast.remove();
+          document.removeEventListener('mouseover', onOver, true);
+          document.removeEventListener('click', onClick, true);
+          document.removeEventListener('keydown', onKey, true);
+          window.__ipPickerCleanup = null;
+        };
+        window.__ipPickerCleanup = cleanup;
+
+        const onOver = (ev) => {
+          if (hovered) hovered.style.outline = prevOutline;
+          hovered = ev.target;
+          prevOutline = hovered.style.outline;
+          hovered.style.outline = '3px solid #ef4444';
+        };
+        const onKey = (ev) => {
+          if (ev.key === 'Escape') {
+            cleanup();
+            console.log('__IP_PICK_CANCEL__');
+          }
+        };
+        const onClick = (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          const sel = buildSelector(ev.target);
+          cleanup();
+          console.log('__IP_PICKED__:' + JSON.stringify({ host: location.hostname, selector: sel }));
+          const ok = document.createElement('div');
+          ok.textContent = '已记住该网站翻页按钮！点“自动滚动”即可自动翻页';
+          ok.style.cssText = 'position:fixed;top:16px;left:50%;transform:translateX(-50%);background:#059669;color:#fff;padding:10px 20px;border-radius:8px;font-size:14px;font-weight:600;z-index:2147483647;box-shadow:0 6px 20px rgba(0,0,0,.3);';
+          document.body.appendChild(ok);
+          setTimeout(() => ok.remove(), 2600);
+        };
+
+        document.addEventListener('mouseover', onOver, true);
+        document.addEventListener('click', onClick, true);
+        document.addEventListener('keydown', onKey, true);
+      })();
+    `);
+  } catch {
+    batchStatus.textContent = '请先等待左侧网页加载完成';
+  }
+});
+
+document.getElementById('btnClearPickNext').addEventListener('click', () => {
+  const host = getCurrentHost();
+  if (host && customNextSelectors[host]) {
+    delete customNextSelectors[host];
+    saveCustomSelectors();
+    batchStatus.textContent = `已清除 ${host} 的自定义按钮`;
+  } else {
+    batchStatus.textContent = '当前网站没有指定翻页按钮';
+  }
+});
+
 async function tryClickLoadMore() {
   if (!document.getElementById('chkLoadMore').checked) return false;
   if (Date.now() - lastPageClickTime < 3200) return false;
 
+  const host = getCurrentHost();
+  const customSelector = (host && customNextSelectors[host]) || '';
   const extraWords = document.getElementById('loadMoreWords').value
     .split(/[,，]/).map(s => s.trim().toLowerCase()).filter(Boolean);
   const words = Array.from(new Set([
@@ -360,28 +497,26 @@ async function tryClickLoadMore() {
     const clicked = await webview.executeJavaScript(`
       (() => {
         const words = ${JSON.stringify(words)};
+        const customSelector = ${JSON.stringify(customSelector)};
         const isVisible = (el) => {
           if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
           const r = el.getBoundingClientRect();
-          if (r.width < 12 || r.height < 12) return false;
+          if (r.width < 10 || r.height < 10) return false;
           const st = getComputedStyle(el);
-          if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
-          return true;
+          return st.display !== 'none' && st.visibility !== 'hidden' && Number(st.opacity) !== 0;
         };
         const isInViewport = (el) => {
           const r = el.getBoundingClientRect();
-          return r.bottom > 0 && r.top < window.innerHeight + 260;
+          return r.bottom > 0 && r.top < window.innerHeight + 350;
         };
         const fire = (el) => {
           if (!el) return false;
           const last = Number(el.dataset.__ipClicked || 0);
           if (Date.now() - last < 3500) return false;
           el.dataset.__ipClicked = String(Date.now());
-          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          try { el.scrollIntoView({ behavior: 'instant', block: 'center' }); } catch {}
           const rect = el.getBoundingClientRect();
-          const cx = rect.left + rect.width / 2;
-          const cy = rect.top + rect.height / 2;
-          const opts = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy };
+          const opts = { bubbles: true, cancelable: true, view: window, clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2 };
           try { el.dispatchEvent(new PointerEvent('pointerdown', opts)); } catch {}
           try { el.dispatchEvent(new MouseEvent('mousedown', opts)); } catch {}
           try { el.dispatchEvent(new MouseEvent('mouseup', opts)); } catch {}
@@ -392,40 +527,36 @@ async function tryClickLoadMore() {
 
         const docH = Math.max(document.body.scrollHeight, document.documentElement.scrollHeight);
         const nearBottom = (window.innerHeight + window.scrollY) >= (docH - 2200);
+
+        // 0. 最高优先级：手动指定的翻页按钮
+        if (customSelector && (nearBottom || window.scrollY > 350)) {
+          const el = document.querySelector(customSelector);
+          if (el && isVisible(el) && fire(el)) return '指定按钮';
+        }
+
         const allBtns = Array.from(document.querySelectorAll('button, a, [role="button"]'));
 
-        // 1. 优先点击文字“加载更多”类按钮（不限于底部）
+        // 1. 文字“加载更多”类按钮
         const loadMoreOnly = ['加载更多', '查看更多', 'load more', 'show more', 'mostra di più', 'voir plus', 'charger plus', 'mehr laden'];
         for (const el of allBtns) {
           if (!isVisible(el) || !isInViewport(el)) continue;
           const txt = (el.innerText || el.textContent || '').trim().toLowerCase();
-          if (!txt || txt.length > 35) continue;
-          if (loadMoreOnly.some(w => txt.includes(w)) && fire(el)) return 'load-more';
+          if (txt && txt.length <= 35 && loadMoreOnly.some(w => txt.includes(w)) && fire(el)) return 'load-more';
         }
 
-        // 以下分页跳转仅在接近底部（兼容长页脚）或翻页条进入屏幕时触发
         if (!nearBottom && window.scrollY < 500) return false;
 
-        // 2. 语义属性匹配
+        // 2. 属性/图标类名
         const attrSelectors = [
-          'a[rel="next"]',
-          'link[rel="next"]',
-          '[aria-label*="next" i]',
-          '[aria-label*="suivant" i]',
-          '[aria-label*="weiter" i]',
-          '[aria-label*="下一页" i]',
-          '[title*="next" i]',
-          '[title*="suivant" i]',
-          '[data-testid*="next" i]',
+          'a[rel="next"]', 'link[rel="next"]',
+          '[aria-label*="next" i]', '[aria-label*="suivant" i]', '[aria-label*="weiter" i]', '[aria-label*="下一页" i]',
+          '[title*="next" i]', '[title*="suivant" i]', '[data-testid*="next" i]',
           '.next a, a.next, button.next, li.next > a, [class*="pagination" i] [class*="next" i], [class*="pager" i] [class*="next" i], [class*="arrow-right" i], [class*="chevron-right" i]'
         ];
         for (const sel of attrSelectors) {
           const el = document.querySelector(sel);
           if (!el) continue;
-          if (el.tagName === 'LINK' && el.href) {
-            location.href = el.href;
-            return 'link-next';
-          }
+          if (el.tagName === 'LINK' && el.href) { location.href = el.href; return 'link-next'; }
           const target = el.closest('a, button, [role="button"]') || el;
           if (isVisible(target) && (nearBottom || isInViewport(target)) && fire(target)) return 'attr-next';
         }
@@ -440,79 +571,50 @@ async function tryClickLoadMore() {
           }
         }
 
-        // 4. 无视类名的通用“数字翻页条”识别（专门攻克 (1) 2 3 ... 42 > 和 2 3 4 [5] 6 7 8 >）
+        // 4. 数字页码序列识别
         const numEls = Array.from(document.querySelectorAll('a, button, li, span')).filter(el => {
-          if (!isVisible(el)) return false;
-          if (el.children.length > 1) return false;
+          if (!isVisible(el) || el.children.length > 1) return false;
           const t = (el.innerText || el.textContent || '').trim();
           return /^\\d{1,4}$/.test(t) && (nearBottom || isInViewport(el));
         });
-
-        // 按共同祖先聚类，找到至少包含 3 个页码数字的翻页容器
         const groups = new Map();
         for (const el of numEls) {
           const p = el.parentElement;
           if (!p) continue;
-          // 往上最多找 2 层作为翻页条容器
           const key = (p.tagName === 'LI' && p.parentElement) ? p.parentElement : p;
           if (!groups.has(key)) groups.set(key, []);
           groups.get(key).push(el);
         }
-
-        for (const [box, items] of groups.entries()) {
-          const nums = items.map(el => parseInt((el.innerText || '').trim(), 10));
-          const uniq = Array.from(new Set(nums)).sort((a, b) => a - b);
+        for (const [, items] of groups.entries()) {
+          const uniq = Array.from(new Set(items.map(el => parseInt((el.innerText || '').trim(), 10)))).sort((a, b) => a - b);
           if (uniq.length < 3) continue;
-          // 必须至少有一对连续数字（如 1-2 或 5-6），避免误点普通数字
           let hasConsecutive = false;
-          for (let i = 1; i < uniq.length; i++) {
-            if (uniq[i] === uniq[i - 1] + 1) { hasConsecutive = true; break; }
-          }
+          for (let i = 1; i < uniq.length; i++) if (uniq[i] === uniq[i - 1] + 1) hasConsecutive = true;
           if (!hasConsecutive) continue;
 
-          // 判断当前页码
           let activeNum = null;
           for (const el of items) {
-            const selfCls = (el.className || '').toString().toLowerCase();
-            const parentCls = (el.parentElement && el.parentElement.className || '').toString().toLowerCase();
-            const ariaCur = el.getAttribute('aria-current') || (el.parentElement && el.parentElement.getAttribute('aria-current')) || '';
-            if (/active|current|selected|is-current/.test(selfCls + ' ' + parentCls) || ariaCur === 'page' || el.disabled) {
+            const cls = ((el.className || '') + ' ' + (el.parentElement?.className || '')).toString().toLowerCase();
+            const aria = el.getAttribute('aria-current') || el.parentElement?.getAttribute('aria-current') || '';
+            if (/active|current|selected|is-current/.test(cls) || aria === 'page' || el.disabled) {
               activeNum = parseInt((el.innerText || '').trim(), 10);
               break;
             }
           }
-          // 若无语义属性，按唯一突出背景色判断（如灰蓝圆底/橙色圆底）
           if (activeNum === null) {
             const bgCount = {};
-            items.forEach(el => {
+            items.forEach(el => { const bg = getComputedStyle(el).backgroundColor; bgCount[bg] = (bgCount[bg] || 0) + 1; });
+            const unique = items.find(el => {
               const bg = getComputedStyle(el).backgroundColor;
-              bgCount[bg] = (bgCount[bg] || 0) + 1;
+              return bgCount[bg] === 1 && bg !== 'rgba(0, 0, 0, 0)';
             });
-            const uniqueBg = items.find(el => bgCount[getComputedStyle(el).backgroundColor] === 1 && getComputedStyle(el).backgroundColor !== 'rgba(0, 0, 0, 0)');
-            if (uniqueBg) activeNum = parseInt((uniqueBg.innerText || '').trim(), 10);
+            if (unique) activeNum = parseInt((unique.innerText || '').trim(), 10);
           }
-
-          // 策略 4a：点高亮页码的下一个数字 (activeNum + 1)
           if (activeNum !== null) {
             const nextEl = items.find(el => parseInt((el.innerText || '').trim(), 10) === activeNum + 1);
-            if (nextEl) {
-              const clickable = nextEl.closest('a, button, [role="button"]') || nextEl;
-              if (fire(clickable)) return 'page-' + (activeNum + 1);
-            }
-          }
-
-          // 策略 4b：点翻页条最右侧的图标箭头按钮 (>)
-          const boxBtns = Array.from(box.querySelectorAll('a, button, [role="button"]')).filter(isVisible);
-          const lastBtn = boxBtns[boxBtns.length - 1];
-          const maxNumEl = items.find(el => parseInt((el.innerText || '').trim(), 10) === uniq[uniq.length - 1]);
-          if (lastBtn && maxNumEl && lastBtn !== maxNumEl && !lastBtn.contains(maxNumEl)) {
-            const t = (lastBtn.innerText || '').trim();
-            if (t === '' || ['>', '›', '»', '→'].includes(t)) {
-              if (fire(lastBtn)) return 'arrow-last';
-            }
+            if (nextEl && fire(nextEl.closest('a, button, [role="button"]') || nextEl)) return 'page-' + (activeNum + 1);
           }
         }
-
         return false;
       })();
     `);
@@ -662,7 +764,7 @@ async function autoScrollTick() {
   let turned = false;
   try {
     const step = getScrollStepPx();
-    await webview.executeJavaScript(`window.scrollBy({ top: ${step}, behavior: "smooth" });`);
+    await webview.executeJavaScript(`window.scrollBy(0, ${step});`);
     await scanDomImages(false);
     turned = await tryClickLoadMore();
   } catch {}
@@ -727,7 +829,7 @@ document.getElementById('btnStartBatch').addEventListener('click', async () => {
     for (let step = 0; step < maxSteps; step++) {
       if (batchAbort) break;
       batchStatus.textContent = `批量 ${i + 1}/${urls.length}：滚动 ${step + 1}/${maxSteps}`;
-      await webview.executeJavaScript(`window.scrollBy({ top: ${getScrollStepPx()}, behavior: "smooth" });`).catch(() => {});
+      await webview.executeJavaScript(`window.scrollBy(0, ${getScrollStepPx()});`).catch(() => {});
       await wait(getScrollIntervalMs());
       await scanDomImages(false);
       const clicked = await tryClickLoadMore();
@@ -779,8 +881,8 @@ document.getElementById('btnClear').addEventListener('click', () => {
 });
 document.getElementById('btnScanNow').addEventListener('click', () => scanDomImages(true));
 
-webview.addEventListener('did-navigate', (e) => { urlInput.value = e.url; });
-webview.addEventListener('did-finish-load', () => { scanDomImages(true); });
+webview.addEventListener('did-navigate', (e) => { urlInput.value = e.url; updatePickStatus(); });
+webview.addEventListener('did-finish-load', () => { updatePickStatus(); scanDomImages(true); });
 
 document.getElementById('btnSelectAll').addEventListener('click', () => {
   const vis = getVisibleSorted();
