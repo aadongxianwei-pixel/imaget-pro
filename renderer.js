@@ -15,11 +15,15 @@ const scrollStepInput = document.getElementById('scrollStepPx');
 const pageInfo = document.getElementById('pageInfo');
 const btnPrevPage = document.getElementById('btnPrevPage');
 const btnNextPage = document.getElementById('btnNextPage');
+const sourceFilterEl = document.getElementById('sourceFilter');
 
 const PAGE_SIZE = 60;
 const SELECTOR_STORE_KEY = 'ipCustomNextSelectors';
 const imagesMap = new Map();
 const renderedKeys = new Set();
+// 记住历史访问过的 URL → 页面标题，防止翻页后延迟返回的图片归错页
+const urlTitleCache = new Map();
+
 let currentPage = 1;
 let seqCounter = 0;
 let saveDir = '';
@@ -31,8 +35,8 @@ let dlRunning = false;
 let dlAbort = false;
 let statsTimer = null;
 let lastPageClickTime = 0;
+let selectedSource = 'all';
 
-// 读取永久保存的自定义翻页按钮（按域名存储）
 let customNextSelectors = {};
 try {
   customNextSelectors = JSON.parse(localStorage.getItem(SELECTOR_STORE_KEY) || '{}') || {};
@@ -89,6 +93,35 @@ function getDlDelayMs() {
   return Number.isFinite(v) && v >= 0 ? Math.min(Math.round(v), 10000) : 0;
 }
 
+function cleanPageUrl(u) {
+  try {
+    const parsed = new URL(u);
+    parsed.hash = '';
+    return parsed.href;
+  } catch {
+    return String(u || '');
+  }
+}
+
+function getDomain(url) {
+  try { return new URL(url).hostname.replace(/^www\./, ''); } catch { return 'site'; }
+}
+
+function safePageTitle() {
+  try { return (webview.getTitle() || getDomain(webview.getURL())).trim().slice(0, 50); } catch { return 'page'; }
+}
+
+function makeSourceKey(domain, title) {
+  return `${domain || 'site'}|${(title || domain || 'page').trim().slice(0, 45)}`;
+}
+
+function makeFolderLabel(img) {
+  const t = (img.pageTitle || '').trim();
+  const d = (img.domain || 'site').trim();
+  if (!t || t === d) return d;
+  return `${d} - ${t}`.slice(0, 55);
+}
+
 function tryUpgradeUrl(rawUrl) {
   if (!document.getElementById('chkUpgradeOrig').checked) return rawUrl;
   try {
@@ -127,14 +160,6 @@ function getBaseFilename(url) {
   }
 }
 
-function getDomain(url) {
-  try { return new URL(url).hostname.replace(/^www\./, ''); } catch { return 'site'; }
-}
-
-function safePageTitle() {
-  try { return (webview.getTitle() || getDomain(webview.getURL())).slice(0, 60); } catch { return 'page'; }
-}
-
 function formatName(img, index1) {
   const tpl = (renameTpl.value || '{name}').trim();
   const base = getBaseFilename(img.fallbackUrl || img.url);
@@ -155,6 +180,7 @@ function updateRenamePreview() {
 renameTpl.addEventListener('input', updateRenamePreview);
 
 function matchesFilter(img) {
+  if (selectedSource !== 'all' && img.sourceKey !== selectedSource) return false;
   if (!filterState.exts.has(img.ext)) return false;
   if (img.width > 0 && (img.width < filterState.minW || img.width > filterState.maxW)) return false;
   if (img.height > 0 && (img.height < filterState.minH || img.height > filterState.maxH)) return false;
@@ -175,18 +201,52 @@ function getVisibleSorted() {
   return list;
 }
 
+function refreshSourceFilter() {
+  const counts = new Map();
+  for (const img of imagesMap.values()) {
+    const k = img.sourceKey;
+    if (!counts.has(k)) counts.set(k, { label: makeFolderLabel(img), count: 0 });
+    counts.get(k).count++;
+  }
+  if (selectedSource !== 'all' && !counts.has(selectedSource)) {
+    selectedSource = 'all';
+  }
+
+  const prev = selectedSource;
+  sourceFilterEl.innerHTML = '';
+  const optAll = document.createElement('option');
+  optAll.value = 'all';
+  optAll.textContent = `全部来源页面 (${imagesMap.size})`;
+  sourceFilterEl.appendChild(optAll);
+
+  for (const [key, info] of counts.entries()) {
+    const opt = document.createElement('option');
+    opt.value = key;
+    opt.textContent = `${info.label} (${info.count})`;
+    sourceFilterEl.appendChild(opt);
+  }
+  sourceFilterEl.value = prev;
+}
+
+sourceFilterEl.addEventListener('change', () => {
+  selectedSource = sourceFilterEl.value;
+  currentPage = 1;
+  renderCurrentPage();
+});
+
 function createCardElement(img) {
   const card = document.createElement('div');
   card.className = `card${img.selected ? ' selected' : ''}`;
   card.dataset.key = img.url;
   const dim = img.width && img.height ? `${img.width}x${img.height}` : '...';
+  const tip = `来源: ${makeFolderLabel(img)}\n页面: ${img.sourceUrl || img.referer}\n图片: ${img.url}`;
 
   card.innerHTML = `
     <input type="checkbox" class="card-check" ${img.selected ? 'checked' : ''} />
     <span class="card-badge">${dim}</span>
     <span class="card-ext">${img.ext}</span>
-    <img src="${img.fallbackUrl}" loading="lazy" />
-    <div class="card-name" title="${img.url}">${img.filename}</div>
+    <img src="${img.fallbackUrl}" loading="lazy" title="${tip.replace(/"/g, '&quot;')}" />
+    <div class="card-name" title="${tip.replace(/"/g, '&quot;')}">${img.filename}</div>
     <div class="card-btns">
       <button class="btn-save-one">保存</button>
       <button class="btn-copy-one">复制链</button>
@@ -223,6 +283,7 @@ function createCardElement(img) {
 }
 
 function updateCounters() {
+  refreshSourceFilter();
   const visible = getVisibleSorted();
   const totalPages = Math.max(1, Math.ceil(visible.length / PAGE_SIZE));
   if (currentPage > totalPages) currentPage = totalPages;
@@ -234,7 +295,7 @@ function updateCounters() {
     btnSaveAll.textContent = `全部保存 (${selectedCount})`;
     btnSaveAll.className = 'primary';
   }
-  pageInfo.textContent = `第 ${currentPage} / ${totalPages} 页（每页 ${PAGE_SIZE} 张）`;
+  pageInfo.textContent = `列表显示：第 ${currentPage} / ${totalPages} 页（每页 ${PAGE_SIZE} 张）`;
   btnPrevPage.disabled = currentPage <= 1;
   btnNextPage.disabled = currentPage >= totalPages;
 }
@@ -267,17 +328,46 @@ function renderCurrentPage() {
   updateCounters();
 }
 
-function addImage(raw) {
+function addImage(raw, fromDom = false) {
   if (!raw || !raw.url || !/^https?:\/\//i.test(raw.url)) return;
   const fallbackUrl = raw.url;
-  const upgradedUrl = tryUpgradeUrl(fallbackUrl);
-  const key = upgradedUrl;
+  const key = tryUpgradeUrl(fallbackUrl);
+
+  // 准确计算该图片真实所属的网页 URL 和标题
+  const refUrl = cleanPageUrl(raw.referer || webview.getURL() || '');
+  const domain = getDomain(refUrl);
+  let title = (raw.pageTitle || '').trim().slice(0, 50);
+
+  if (fromDom && refUrl) {
+    if (title) urlTitleCache.set(refUrl, title);
+  } else if (!title) {
+    if (urlTitleCache.has(refUrl)) {
+      title = urlTitleCache.get(refUrl);
+    } else if (refUrl === cleanPageUrl(webview.getURL())) {
+      title = safePageTitle();
+    } else {
+      title = domain;
+    }
+  }
+  const sourceKey = makeSourceKey(domain, title);
 
   if (imagesMap.has(key)) {
     const ex = imagesMap.get(key);
     if (raw.width > ex.width) ex.width = raw.width;
     if (raw.height > ex.height) ex.height = raw.height;
     if (raw.mime && !ex.mime) ex.mime = raw.mime;
+
+    // 关键：DOM 扫到的真实归属信息优先覆盖网络拦截的滞后归属
+    if (fromDom && !ex.fromDom) {
+      ex.fromDom = true;
+      ex.referer = refUrl;
+      ex.sourceUrl = refUrl;
+      ex.domain = domain;
+      ex.pageTitle = title;
+      ex.sourceKey = sourceKey;
+      scheduleCounters();
+    }
+
     if (renderedKeys.has(key) && ex.width && ex.height) {
       const card = grid.querySelector(`.card[data-key="${CSS.escape(key)}"]`);
       if (card) card.querySelector('.card-badge').textContent = `${ex.width}x${ex.height}`;
@@ -285,7 +375,6 @@ function addImage(raw) {
     return;
   }
 
-  const ref = raw.referer || webview.getURL() || '';
   const item = {
     order: ++seqCounter,
     url: key,
@@ -295,9 +384,12 @@ function addImage(raw) {
     width: raw.width || 0,
     height: raw.height || 0,
     filename: getBaseFilename(key),
-    referer: ref,
-    domain: getDomain(ref),
-    pageTitle: raw.pageTitle || safePageTitle(),
+    referer: refUrl,
+    sourceUrl: refUrl,
+    domain,
+    pageTitle: title,
+    sourceKey,
+    fromDom,
     selected: true
   };
   imagesMap.set(key, item);
@@ -360,12 +452,12 @@ async function scanDomImages(includeBg = false) {
       })();
     `);
     if (res && res.items) {
-      res.items.forEach(item => addImage({ ...item, referer: res.href, pageTitle: res.title }));
+      if (res.href && res.title) urlTitleCache.set(cleanPageUrl(res.href), res.title.trim().slice(0, 50));
+      res.items.forEach(item => addImage({ ...item, referer: res.href, pageTitle: res.title }, true));
     }
   } catch {}
 }
 
-// 接收内置网页里“指定翻页按钮”选出的选择器
 webview.addEventListener('console-message', (e) => {
   const msg = e.message || '';
   if (msg.startsWith('__IP_PICKED__:')) {
@@ -383,7 +475,6 @@ webview.addEventListener('console-message', (e) => {
   }
 });
 
-// 点选模式：在左侧内置网页中红框高亮，点一下“下一页 / >”即可记住
 document.getElementById('btnPickNext').addEventListener('click', async () => {
   stopAutoScroll();
   batchStatus.textContent = '请点击左侧网页上的“下一页 / >”（按 Esc 取消）';
@@ -528,15 +619,12 @@ async function tryClickLoadMore() {
         const docH = Math.max(document.body.scrollHeight, document.documentElement.scrollHeight);
         const nearBottom = (window.innerHeight + window.scrollY) >= (docH - 2200);
 
-        // 0. 最高优先级：手动指定的翻页按钮
         if (customSelector && (nearBottom || window.scrollY > 350)) {
           const el = document.querySelector(customSelector);
           if (el && isVisible(el) && fire(el)) return '指定按钮';
         }
 
         const allBtns = Array.from(document.querySelectorAll('button, a, [role="button"]'));
-
-        // 1. 文字“加载更多”类按钮
         const loadMoreOnly = ['加载更多', '查看更多', 'load more', 'show more', 'mostra di più', 'voir plus', 'charger plus', 'mehr laden'];
         for (const el of allBtns) {
           if (!isVisible(el) || !isInViewport(el)) continue;
@@ -546,7 +634,6 @@ async function tryClickLoadMore() {
 
         if (!nearBottom && window.scrollY < 500) return false;
 
-        // 2. 属性/图标类名
         const attrSelectors = [
           'a[rel="next"]', 'link[rel="next"]',
           '[aria-label*="next" i]', '[aria-label*="suivant" i]', '[aria-label*="weiter" i]', '[aria-label*="下一页" i]',
@@ -561,7 +648,6 @@ async function tryClickLoadMore() {
           if (isVisible(target) && (nearBottom || isInViewport(target)) && fire(target)) return 'attr-next';
         }
 
-        // 3. 符号 / 文字下一页
         for (const el of allBtns) {
           if (!isVisible(el) || !(nearBottom || isInViewport(el))) continue;
           const txt = (el.innerText || el.textContent || '').trim().toLowerCase();
@@ -571,7 +657,6 @@ async function tryClickLoadMore() {
           }
         }
 
-        // 4. 数字页码序列识别
         const numEls = Array.from(document.querySelectorAll('a, button, li, span')).filter(el => {
           if (!isVisible(el) || el.children.length > 1) return false;
           const t = (el.innerText || el.textContent || '').trim();
@@ -709,7 +794,8 @@ async function downloadBatch(items) {
               outExt = targetFmt;
             } catch {}
           }
-          const subfolder = useSubfolder ? (item.pageTitle || item.domain) : '';
+          // 精确按该图片的真实来源页面建文件夹：域名 - 页面标题
+          const subfolder = useSubfolder ? makeFolderLabel(item) : '';
           const saveRes = await window.api.saveImageFile({
             batchId,
             buffer: outBuf,
@@ -845,14 +931,20 @@ document.getElementById('btnStartBatch').addEventListener('click', async () => {
   batchStatus.textContent = batchAbort ? '批量已停止' : `批量完成（共 ${urls.length} 页）`;
 });
 
-window.api.onImageDetected((d) => addImage(d));
+// 网络拦截（标记 fromDom = false，后续 DOM 扫到后会修正为精确来源）
+window.api.onImageDetected((d) => addImage(d, false));
 
+// 真 Chrome 导入（精确标记来源 URL 与标题，并自动切换显示该来源）
 window.api.onExternalImages((payload) => {
   const list = Array.isArray(payload.images) ? payload.images : [];
-  const ref = payload.url || '';
-  const title = payload.title || '';
-  list.forEach((item) => addImage({ ...item, referer: ref, pageTitle: title }));
-  statusText.textContent = `已从真 Chrome 导入 ${list.length} 张图片（${title || ref}）`;
+  const ref = cleanPageUrl(payload.url || '');
+  const title = (payload.title || '').trim().slice(0, 50);
+  if (ref && title) urlTitleCache.set(ref, title);
+  list.forEach((item) => addImage({ ...item, referer: ref, pageTitle: title }, true));
+  const key = makeSourceKey(getDomain(ref), title);
+  selectedSource = key;
+  currentPage = 1;
+  statusText.textContent = `已从真 Chrome 导入 ${list.length} 张图片（已自动切到该页面分组）`;
   renderCurrentPage();
 });
 
@@ -876,13 +968,20 @@ document.getElementById('btnReload').addEventListener('click', () => webview.rel
 document.getElementById('btnClear').addEventListener('click', () => {
   imagesMap.clear();
   renderedKeys.clear();
+  selectedSource = 'all';
   currentPage = 1;
   renderCurrentPage();
 });
 document.getElementById('btnScanNow').addEventListener('click', () => scanDomImages(true));
 
 webview.addEventListener('did-navigate', (e) => { urlInput.value = e.url; updatePickStatus(); });
-webview.addEventListener('did-finish-load', () => { updatePickStatus(); scanDomImages(true); });
+webview.addEventListener('did-finish-load', () => {
+  const curUrl = cleanPageUrl(webview.getURL());
+  const curTitle = safePageTitle();
+  if (curUrl && curTitle) urlTitleCache.set(curUrl, curTitle);
+  updatePickStatus();
+  scanDomImages(true);
+});
 
 document.getElementById('btnSelectAll').addEventListener('click', () => {
   const vis = getVisibleSorted();
