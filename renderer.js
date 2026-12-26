@@ -21,7 +21,6 @@ const PAGE_SIZE = 60;
 const SELECTOR_STORE_KEY = 'ipCustomNextSelectors';
 const imagesMap = new Map();
 const renderedKeys = new Set();
-// 记住历史访问过的 URL → 页面标题，防止翻页后延迟返回的图片归错页
 const urlTitleCache = new Map();
 
 let currentPage = 1;
@@ -333,7 +332,6 @@ function addImage(raw, fromDom = false) {
   const fallbackUrl = raw.url;
   const key = tryUpgradeUrl(fallbackUrl);
 
-  // 准确计算该图片真实所属的网页 URL 和标题
   const refUrl = cleanPageUrl(raw.referer || webview.getURL() || '');
   const domain = getDomain(refUrl);
   let title = (raw.pageTitle || '').trim().slice(0, 50);
@@ -357,7 +355,6 @@ function addImage(raw, fromDom = false) {
     if (raw.height > ex.height) ex.height = raw.height;
     if (raw.mime && !ex.mime) ex.mime = raw.mime;
 
-    // 关键：DOM 扫到的真实归属信息优先覆盖网络拦截的滞后归属
     if (fromDom && !ex.fromDom) {
       ex.fromDom = true;
       ex.referer = refUrl;
@@ -543,7 +540,7 @@ document.getElementById('btnPickNext').addEventListener('click', async () => {
           cleanup();
           console.log('__IP_PICKED__:' + JSON.stringify({ host: location.hostname, selector: sel }));
           const ok = document.createElement('div');
-          ok.textContent = '已记住该网站翻页按钮！点“自动滚动”即可自动翻页';
+          ok.textContent = '已记住该网站翻页按钮！点“自动滚动”即可滚动到底后自动翻页';
           ok.style.cssText = 'position:fixed;top:16px;left:50%;transform:translateX(-50%);background:#059669;color:#fff;padding:10px 20px;border-radius:8px;font-size:14px;font-weight:600;z-index:2147483647;box-shadow:0 6px 20px rgba(0,0,0,.3);';
           document.body.appendChild(ok);
           setTimeout(() => ok.remove(), 2600);
@@ -570,7 +567,8 @@ document.getElementById('btnClearPickNext').addEventListener('click', () => {
   }
 });
 
-async function tryClickLoadMore() {
+// allowPageTurn 只有在真正滚动到页面底部不动后才会变成 true，彻底杜绝提前跳页！
+async function tryClickLoadMore(allowPageTurn = false) {
   if (!document.getElementById('chkLoadMore').checked) return false;
   if (Date.now() - lastPageClickTime < 3200) return false;
 
@@ -589,6 +587,7 @@ async function tryClickLoadMore() {
       (() => {
         const words = ${JSON.stringify(words)};
         const customSelector = ${JSON.stringify(customSelector)};
+        const allowPageTurn = ${allowPageTurn ? 'true' : 'false'};
         const isVisible = (el) => {
           if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
           const r = el.getBoundingClientRect();
@@ -616,15 +615,9 @@ async function tryClickLoadMore() {
           return true;
         };
 
-        const docH = Math.max(document.body.scrollHeight, document.documentElement.scrollHeight);
-        const nearBottom = (window.innerHeight + window.scrollY) >= (docH - 2200);
-
-        if (customSelector && (nearBottom || window.scrollY > 350)) {
-          const el = document.querySelector(customSelector);
-          if (el && isVisible(el) && fire(el)) return '指定按钮';
-        }
-
         const allBtns = Array.from(document.querySelectorAll('button, a, [role="button"]'));
+
+        // 1. 同页追加的“加载更多”按钮，进入屏幕即可点击
         const loadMoreOnly = ['加载更多', '查看更多', 'load more', 'show more', 'mostra di più', 'voir plus', 'charger plus', 'mehr laden'];
         for (const el of allBtns) {
           if (!isVisible(el) || !isInViewport(el)) continue;
@@ -632,8 +625,16 @@ async function tryClickLoadMore() {
           if (txt && txt.length <= 35 && loadMoreOnly.some(w => txt.includes(w)) && fire(el)) return 'load-more';
         }
 
-        if (!nearBottom && window.scrollY < 500) return false;
+        // 关键修复：只有真正滚动到底部不动后，才允许点“指定翻页按钮”或“下一页”！
+        if (!allowPageTurn) return false;
 
+        // 0. 最高优先级：手动指定的翻页按钮
+        if (customSelector) {
+          const el = document.querySelector(customSelector);
+          if (el && isVisible(el) && fire(el)) return '指定按钮';
+        }
+
+        // 2. 属性/图标类名
         const attrSelectors = [
           'a[rel="next"]', 'link[rel="next"]',
           '[aria-label*="next" i]', '[aria-label*="suivant" i]', '[aria-label*="weiter" i]', '[aria-label*="下一页" i]',
@@ -645,11 +646,12 @@ async function tryClickLoadMore() {
           if (!el) continue;
           if (el.tagName === 'LINK' && el.href) { location.href = el.href; return 'link-next'; }
           const target = el.closest('a, button, [role="button"]') || el;
-          if (isVisible(target) && (nearBottom || isInViewport(target)) && fire(target)) return 'attr-next';
+          if (isVisible(target) && fire(target)) return 'attr-next';
         }
 
+        // 3. 符号 / 文字下一页
         for (const el of allBtns) {
-          if (!isVisible(el) || !(nearBottom || isInViewport(el))) continue;
+          if (!isVisible(el)) continue;
           const txt = (el.innerText || el.textContent || '').trim().toLowerCase();
           if (!txt || txt.length > 25) continue;
           if (['>', '›', '»', '→', 'next', 'suivant'].includes(txt) || words.some(w => txt === w)) {
@@ -657,10 +659,11 @@ async function tryClickLoadMore() {
           }
         }
 
+        // 4. 数字页码序列识别
         const numEls = Array.from(document.querySelectorAll('a, button, li, span')).filter(el => {
           if (!isVisible(el) || el.children.length > 1) return false;
           const t = (el.innerText || el.textContent || '').trim();
-          return /^\\d{1,4}$/.test(t) && (nearBottom || isInViewport(el));
+          return /^\\d{1,4}$/.test(t);
         });
         const groups = new Map();
         for (const el of numEls) {
@@ -794,7 +797,6 @@ async function downloadBatch(items) {
               outExt = targetFmt;
             } catch {}
           }
-          // 精确按该图片的真实来源页面建文件夹：域名 - 页面标题
           const subfolder = useSubfolder ? makeFolderLabel(item) : '';
           const saveRes = await window.api.saveImageFile({
             batchId,
@@ -845,14 +847,26 @@ function stopAutoScroll() {
   btnAutoScroll.className = 'primary';
 }
 
+// 先滚动并确认真正到达底部停住，才允许触发翻页！
 async function autoScrollTick() {
   if (!autoScrolling) return;
   let turned = false;
   try {
     const step = getScrollStepPx();
-    await webview.executeJavaScript(`window.scrollBy(0, ${step});`);
+    const scrollInfo = await webview.executeJavaScript(`
+      (() => {
+        const beforeY = window.scrollY;
+        window.scrollBy(0, ${step});
+        const afterY = window.scrollY;
+        const docH = Math.max(document.body.scrollHeight, document.documentElement.scrollHeight);
+        const atBottom = (afterY - beforeY) < 20 || (afterY + window.innerHeight) >= (docH - 60);
+        return { moved: afterY - beforeY, atBottom };
+      })();
+    `);
+
     await scanDomImages(false);
-    turned = await tryClickLoadMore();
+    const allowPageTurn = Boolean(scrollInfo && scrollInfo.atBottom);
+    turned = await tryClickLoadMore(allowPageTurn);
   } catch {}
   if (autoScrolling) {
     const nextDelay = turned ? Math.max(3000, getScrollIntervalMs()) : getScrollIntervalMs();
@@ -915,13 +929,22 @@ document.getElementById('btnStartBatch').addEventListener('click', async () => {
     for (let step = 0; step < maxSteps; step++) {
       if (batchAbort) break;
       batchStatus.textContent = `批量 ${i + 1}/${urls.length}：滚动 ${step + 1}/${maxSteps}`;
-      await webview.executeJavaScript(`window.scrollBy(0, ${getScrollStepPx()});`).catch(() => {});
+      const scrollInfo = await webview.executeJavaScript(`
+        (() => {
+          const beforeY = window.scrollY;
+          window.scrollBy(0, ${getScrollStepPx()});
+          const afterY = window.scrollY;
+          const docH = Math.max(document.body.scrollHeight, document.documentElement.scrollHeight);
+          return { docH, atBottom: (afterY - beforeY) < 20 || (afterY + window.innerHeight) >= (docH - 60) };
+        })();
+      `).catch(() => ({ docH: 0, atBottom: false }));
+
       await wait(getScrollIntervalMs());
       await scanDomImages(false);
-      const clicked = await tryClickLoadMore();
+      const clicked = await tryClickLoadMore(Boolean(scrollInfo && scrollInfo.atBottom));
       if (clicked) { stall = 0; await wait(Math.max(2500, getScrollIntervalMs())); continue; }
-      const h = await webview.executeJavaScript('document.body.scrollHeight').catch(() => 0);
-      if (h === lastHeight) { stall++; if (stall >= 3) break; } else { stall = 0; lastHeight = h; }
+      const h = scrollInfo ? scrollInfo.docH : 0;
+      if (h === lastHeight && scrollInfo.atBottom) { stall++; if (stall >= 3) break; } else { stall = 0; lastHeight = h; }
     }
   }
 
@@ -931,10 +954,8 @@ document.getElementById('btnStartBatch').addEventListener('click', async () => {
   batchStatus.textContent = batchAbort ? '批量已停止' : `批量完成（共 ${urls.length} 页）`;
 });
 
-// 网络拦截（标记 fromDom = false，后续 DOM 扫到后会修正为精确来源）
 window.api.onImageDetected((d) => addImage(d, false));
 
-// 真 Chrome 导入（精确标记来源 URL 与标题，并自动切换显示该来源）
 window.api.onExternalImages((payload) => {
   const list = Array.isArray(payload.images) ? payload.images : [];
   const ref = cleanPageUrl(payload.url || '');
