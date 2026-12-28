@@ -17,7 +17,7 @@ const btnPrevPage = document.getElementById('btnPrevPage');
 const btnNextPage = document.getElementById('btnNextPage');
 const sourceFilterEl = document.getElementById('sourceFilter');
 
-const SELECTOR_STORE_KEY = 'ipCustomNextSelectors';
+const SELECTOR_STORE_KEY = 'ipCustomNextSelectorsV2';
 const MAX_ALL_RENDER = 400;
 
 const imagesMap = new Map();
@@ -38,26 +38,31 @@ let lastPageClickTime = 0;
 let lastTurnFromUrl = '';
 let selectedSource = 'all';
 
-// 严格底部检测状态（彻底解决 CSS 平滑滚动导致的提前狂跳！）
 let prevScrollY = -1;
 let bottomStableCount = 0;
 
-let customNextSelectors = {};
+// 使用新键名，自动淘汰旧版“左数第N个”错误选择器
+let customNextRules = {};
 try {
-  customNextSelectors = JSON.parse(localStorage.getItem(SELECTOR_STORE_KEY) || '{}') || {};
+  customNextRules = JSON.parse(localStorage.getItem(SELECTOR_STORE_KEY) || '{}') || {};
 } catch {
-  customNextSelectors = {};
+  customNextRules = {};
 }
-function saveCustomSelectors() {
-  try { localStorage.setItem(SELECTOR_STORE_KEY, JSON.stringify(customNextSelectors)); } catch {}
+function saveCustomRules() {
+  try { localStorage.setItem(SELECTOR_STORE_KEY, JSON.stringify(customNextRules)); } catch {}
 }
 function getCurrentHost() {
   try { return new URL(webview.getURL()).hostname; } catch { return ''; }
 }
+function describeRule(rule) {
+  if (!rule) return '';
+  if (rule.mode === 'urlParam' && rule.param) return `页码参数 ${rule.param}+1`;
+  return rule.selector || String(rule);
+}
 function updatePickStatus() {
   const host = getCurrentHost();
-  if (host && customNextSelectors[host]) {
-    batchStatus.textContent = `已记住 ${host} 翻页按钮（仅用此按钮）`;
+  if (host && customNextRules[host]) {
+    batchStatus.textContent = `已记住 ${host} 翻页（${describeRule(customNextRules[host])}）`;
   }
 }
 
@@ -70,16 +75,15 @@ let filterState = {
 };
 
 (async () => {
-  // 自动把左上角和标题栏更新为 v2.6，方便一眼确认版本
-  document.title = 'ImagetPro v2.6';
+  document.title = 'ImagetPro v2.7';
   const brandEl = document.querySelector('.brand');
-  if (brandEl) brandEl.textContent = 'ImagetPro v2.6';
+  if (brandEl) brandEl.textContent = 'ImagetPro v2.7';
 
   saveDir = await window.api.getDefaultDir();
   saveDirInput.value = saveDir;
   updateRenamePreview();
   updateCounters();
-  statusText.textContent = 'ImagetPro v2.6 已就绪（三重底部确认防狂跳 + 1:1 真实网页分页）';
+  statusText.textContent = 'ImagetPro v2.7 已就绪（已修复 < 出现导致跳 2 页的 Bug）';
 })();
 
 function getScrollIntervalMs() {
@@ -517,11 +521,12 @@ webview.addEventListener('console-message', (e) => {
   if (msg.startsWith('__IP_PICKED__:')) {
     try {
       const data = JSON.parse(msg.slice('__IP_PICKED__:'.length));
-      if (data && data.host && data.selector) {
-        customNextSelectors[data.host] = data.selector;
-        saveCustomSelectors();
-        batchStatus.textContent = `已记住 ${data.host} 翻页按钮（仅用此按钮）`;
-        statusText.textContent = `已记住翻页按钮：${data.selector}`;
+      if (data && data.host && (data.selector || data.param)) {
+        customNextRules[data.host] = data;
+        saveCustomRules();
+        const desc = describeRule(data);
+        batchStatus.textContent = `已记住 ${data.host}（${desc}）`;
+        statusText.textContent = `已记住翻页规则：${desc}`;
       }
     } catch {}
   } else if (msg === '__IP_PICK_CANCEL__') {
@@ -529,6 +534,9 @@ webview.addEventListener('console-message', (e) => {
   }
 });
 
+// 关键修复：
+// 1. 优先识别网址中的页码参数（如 p / page / ful_iPageNumber），直接精确 +1！
+// 2. 选择器改用 :nth-last-of-type(...) 从右往左数，彻底避免左边出现 < 箭头时错位点到数字 5/7/9！
 document.getElementById('btnPickNext').addEventListener('click', async () => {
   stopAutoScroll();
   batchStatus.textContent = '请点击左侧网页上的“下一页 / >”（按 Esc 取消）';
@@ -542,7 +550,35 @@ document.getElementById('btnPickNext').addEventListener('click', async () => {
         toast.style.cssText = 'position:fixed;top:16px;left:50%;transform:translateX(-50%);background:#059669;color:#fff;padding:10px 20px;border-radius:8px;font-size:14px;font-weight:600;z-index:2147483647;box-shadow:0 6px 20px rgba(0,0,0,.3);';
         document.body.appendChild(toast);
 
-        const buildSelector = (el) => {
+        // 优先检测是否可以通过网址参数精确 +1 翻页
+        const detectUrlParam = (target) => {
+          const link = target.closest('a[href]');
+          if (!link || !link.href) return '';
+          try {
+            const cur = new URL(location.href);
+            const next = new URL(link.href, location.href);
+            if (cur.origin !== next.origin) return '';
+            const candidates = ['p', 'page', 'pg', 'ful_iPageNumber', 'pageNumber', 'paged'];
+            for (const k of candidates) {
+              const nv = next.searchParams.get(k);
+              if (nv && /^\\d+$/.test(nv)) {
+                const cv = cur.searchParams.get(k);
+                const cNum = cv && /^\\d+$/.test(cv) ? parseInt(cv, 10) : 1;
+                if (parseInt(nv, 10) === cNum + 1) return k;
+              }
+            }
+            for (const [k, nv] of next.searchParams.entries()) {
+              if (!/^\\d+$/.test(nv)) continue;
+              const cv = cur.searchParams.get(k);
+              const cNum = cv && /^\\d+$/.test(cv) ? parseInt(cv, 10) : 1;
+              if (parseInt(nv, 10) === cNum + 1 && /page|pg|^p$/i.test(k)) return k;
+            }
+          } catch {}
+          return '';
+        };
+
+        // 使用 :nth-last-of-type 从右往左数（即使左边多了 <，最右边的 > 永远是倒数第 1 个！）
+        const buildRightAnchoredSelector = (el) => {
           const target = el.closest('a, button, [role="button"]') || el;
           if (target.id) return '#' + CSS.escape(target.id);
           if (target.getAttribute('rel') === 'next') return target.tagName.toLowerCase() + '[rel="next"]';
@@ -550,6 +586,7 @@ document.getElementById('btnPickNext').addEventListener('click', async () => {
           if (aria) return target.tagName.toLowerCase() + '[aria-label="' + CSS.escape(aria) + '"]';
           const testId = target.getAttribute('data-testid');
           if (testId) return '[data-testid="' + CSS.escape(testId) + '"]';
+
           const parts = [];
           let cur = target, depth = 0;
           while (cur && cur.nodeType === 1 && cur !== document.body && depth < 6) {
@@ -558,7 +595,12 @@ document.getElementById('btnPickNext').addEventListener('click', async () => {
             const parent = cur.parentElement;
             if (parent) {
               const same = Array.from(parent.children).filter(c => c.tagName === cur.tagName);
-              parts.unshift(same.length > 1 ? tag + ':nth-of-type(' + (same.indexOf(cur) + 1) + ')' : tag);
+              if (same.length > 1) {
+                const idxFromRight = same.length - same.indexOf(cur);
+                parts.unshift(tag + ':nth-last-of-type(' + idxFromRight + ')');
+              } else {
+                parts.unshift(tag);
+              }
             } else {
               parts.unshift(tag);
             }
@@ -593,14 +635,22 @@ document.getElementById('btnPickNext').addEventListener('click', async () => {
         const onClick = (ev) => {
           ev.preventDefault();
           ev.stopPropagation();
-          const sel = buildSelector(ev.target);
+          const target = ev.target.closest('a, button, [role="button"]') || ev.target;
+          const param = detectUrlParam(target);
+          const sel = buildRightAnchoredSelector(target);
           cleanup();
-          console.log('__IP_PICKED__:' + JSON.stringify({ host: location.hostname, selector: sel }));
+          const rule = param
+            ? { host: location.hostname, mode: 'urlParam', param, selector: sel }
+            : { host: location.hostname, mode: 'selector', selector: sel };
+          console.log('__IP_PICKED__:' + JSON.stringify(rule));
+
           const ok = document.createElement('div');
-          ok.textContent = '已记住翻页按钮！点“自动滚动”即可滚到底后再精确翻 1 页';
+          ok.textContent = param
+            ? ('已记住翻页规则：网址参数 ' + param + ' 每次精确 +1！')
+            : '已记住翻页按钮（右侧锚定，绝不错位）！';
           ok.style.cssText = 'position:fixed;top:16px;left:50%;transform:translateX(-50%);background:#059669;color:#fff;padding:10px 20px;border-radius:8px;font-size:14px;font-weight:600;z-index:2147483647;box-shadow:0 6px 20px rgba(0,0,0,.3);';
           document.body.appendChild(ok);
-          setTimeout(() => ok.remove(), 2600);
+          setTimeout(() => ok.remove(), 3000);
         };
 
         document.addEventListener('mouseover', onOver, true);
@@ -615,12 +665,12 @@ document.getElementById('btnPickNext').addEventListener('click', async () => {
 
 document.getElementById('btnClearPickNext').addEventListener('click', () => {
   const host = getCurrentHost();
-  if (host && customNextSelectors[host]) {
-    delete customNextSelectors[host];
-    saveCustomSelectors();
-    batchStatus.textContent = `已清除 ${host} 的自定义按钮`;
+  if (host && customNextRules[host]) {
+    delete customNextRules[host];
+    saveCustomRules();
+    batchStatus.textContent = `已清除 ${host} 的自定义翻页规则`;
   } else {
-    batchStatus.textContent = '当前网站没有指定翻页按钮';
+    batchStatus.textContent = '当前网站没有指定翻页规则';
   }
 });
 
@@ -631,7 +681,31 @@ async function tryClickLoadMore(allowPageTurn = false) {
   if (Date.now() - lastPageClickTime < 2200) return false;
 
   const host = getCurrentHost();
-  const customSelector = (host && customNextSelectors[host]) || '';
+  const rule = (host && customNextRules[host]) || null;
+
+  // 模式 A：网址页码参数精确 +1（最稳！100% 顺序 1→2→3→4→5，绝不跳 2 页！）
+  if (rule && rule.mode === 'urlParam' && rule.param) {
+    if (!allowPageTurn) return false;
+    try {
+      const u = new URL(webview.getURL());
+      const cv = u.searchParams.get(rule.param);
+      const curNum = (cv && /^\d+$/.test(cv)) ? parseInt(cv, 10) : 1;
+      u.searchParams.set(rule.param, String(curNum + 1));
+      const nextUrl = u.href;
+      if (cleanPageUrl(nextUrl) !== curUrl) {
+        lastPageClickTime = Date.now();
+        lastTurnFromUrl = curUrl;
+        bottomStableCount = 0;
+        prevScrollY = -1;
+        batchStatus.textContent = `精确翻页 → 第 ${curNum + 1} 页`;
+        webview.loadURL(nextUrl);
+        return true;
+      }
+    } catch {}
+    return false;
+  }
+
+  const customSelector = rule ? (rule.selector || '') : '';
   const extraWords = document.getElementById('loadMoreWords').value
     .split(/[,，]/).map(s => s.trim().toLowerCase()).filter(Boolean);
   const exactNextWords = Array.from(new Set([
@@ -656,25 +730,20 @@ async function tryClickLoadMore(allowPageTurn = false) {
           const r = el.getBoundingClientRect();
           return r.bottom > 0 && r.top < window.innerHeight + 350;
         };
-        // 严格只触发 1 次 click()
         const fireOnce = (el) => {
           if (!el) return false;
           if (window.__ipLastTurnAt && Date.now() - window.__ipLastTurnAt < 4500) return false;
           window.__ipLastTurnAt = Date.now();
           try { el.scrollIntoView({ behavior: 'instant', block: 'center' }); } catch {}
           try {
-            if (typeof el.click === 'function') {
-              el.click();
-            } else {
-              el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
-            }
+            if (typeof el.click === 'function') el.click();
+            else el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
             return true;
           } catch {
             return false;
           }
         };
 
-        // 如果用户已手动“指定翻页按钮”，只认这一个按钮！
         if (customSelector) {
           if (!allowPageTurn) return false;
           const el = document.querySelector(customSelector);
@@ -683,7 +752,6 @@ async function tryClickLoadMore(allowPageTurn = false) {
         }
 
         const allBtns = Array.from(document.querySelectorAll('button, a, [role="button"]'));
-
         const loadMoreOnly = ['加载更多', '查看更多', 'load more', 'show more', 'mostra di più', 'voir plus', 'charger plus', 'mehr laden'];
         for (const el of allBtns) {
           if (!isVisible(el) || !isInViewport(el)) continue;
@@ -907,7 +975,6 @@ function stopAutoScroll() {
   btnAutoScroll.className = 'primary';
 }
 
-// 强制 instant 滚动 + 三重底部确认（彻底免疫 CSS scroll-behavior: smooth！）
 async function autoScrollTick() {
   if (!autoScrolling) return;
   let turned = false;
@@ -939,7 +1006,6 @@ async function autoScrollTick() {
       prevScrollY = info ? info.curY : -1;
     }
 
-    // 必须真正停在最底部至少 1 个完整间隔，才允许触发翻页！
     const allowTurn = Boolean(info && info.nearBottom && bottomStableCount >= 1);
     turned = await tryClickLoadMore(allowTurn);
   } catch {}
