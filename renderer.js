@@ -17,13 +17,14 @@ const btnPrevPage = document.getElementById('btnPrevPage');
 const btnNextPage = document.getElementById('btnNextPage');
 const sourceFilterEl = document.getElementById('sourceFilter');
 
-const PAGE_SIZE = 60;
 const SELECTOR_STORE_KEY = 'ipCustomNextSelectors';
+const MAX_ALL_RENDER = 400; // “全部汇总”视图最多同时渲染 400 张防止卡死；单页视图不限制
+
 const imagesMap = new Map();
 const renderedKeys = new Set();
 const urlTitleCache = new Map();
+const pageOrder = []; // 按真实访问顺序保存每个网页 URL（1 个网页 = 1 页）
 
-let currentPage = 1;
 let seqCounter = 0;
 let saveDir = '';
 let scrollTimer = null;
@@ -34,7 +35,8 @@ let dlRunning = false;
 let dlAbort = false;
 let statsTimer = null;
 let lastPageClickTime = 0;
-let selectedSource = 'all';
+let lastTurnFromUrl = '';
+let selectedSource = 'all'; // 'all' 或具体的 cleanPageUrl
 
 let customNextSelectors = {};
 try {
@@ -51,7 +53,7 @@ function getCurrentHost() {
 function updatePickStatus() {
   const host = getCurrentHost();
   if (host && customNextSelectors[host]) {
-    batchStatus.textContent = `已记住 ${host} 翻页按钮`;
+    batchStatus.textContent = `已记住 ${host} 翻页按钮（仅用此按钮）`;
   }
 }
 
@@ -68,6 +70,7 @@ let filterState = {
   saveDirInput.value = saveDir;
   updateRenamePreview();
   updateCounters();
+  statusText.textContent = 'ImagetPro v2.5 已就绪（按真实网页 1:1 分页，修复跳2页与误点商品）';
 })();
 
 function getScrollIntervalMs() {
@@ -106,19 +109,37 @@ function getDomain(url) {
   try { return new URL(url).hostname.replace(/^www\./, ''); } catch { return 'site'; }
 }
 
-function safePageTitle() {
-  try { return (webview.getTitle() || getDomain(webview.getURL())).trim().slice(0, 50); } catch { return 'page'; }
+function extractPageNum(url) {
+  try {
+    const u = new URL(url);
+    for (const k of ['p', 'page', 'pg', 'ful_iPageNumber', 'pageNumber']) {
+      const val = u.searchParams.get(k);
+      if (val && /^\d+$/.test(val)) return `P${val}`;
+    }
+    const m = u.pathname.match(/\/page\/(\d+)/i);
+    if (m) return `P${m[1]}`;
+  } catch {}
+  return '';
 }
 
-function makeSourceKey(domain, title) {
-  return `${domain || 'site'}|${(title || domain || 'page').trim().slice(0, 45)}`;
+function safePageTitle() {
+  try { return (webview.getTitle() || getDomain(webview.getURL())).trim().slice(0, 45); } catch { return 'page'; }
 }
 
 function makeFolderLabel(img) {
-  const t = (img.pageTitle || '').trim();
+  const pTag = extractPageNum(img.sourceUrl || img.referer || '');
   const d = (img.domain || 'site').trim();
-  if (!t || t === d) return d;
-  return `${d} - ${t}`.slice(0, 55);
+  const t = (img.pageTitle || '').trim();
+  const base = (!t || t === d) ? d : `${d} - ${t}`.slice(0, 48);
+  return pTag ? `${base} [${pTag}]` : base;
+}
+
+function makeShortLabel(pageUrl) {
+  const d = getDomain(pageUrl);
+  const pTag = extractPageNum(pageUrl);
+  const title = urlTitleCache.get(pageUrl) || '';
+  const tail = pTag ? ` ${pTag}` : '';
+  return title ? `${d}${tail} · ${title.slice(0, 18)}` : `${d}${tail}`;
 }
 
 function tryUpgradeUrl(rawUrl) {
@@ -200,36 +221,45 @@ function getVisibleSorted() {
   return list;
 }
 
-function refreshSourceFilter() {
+function ensurePageInOrder(sourceKey) {
+  if (!sourceKey) return;
+  if (!pageOrder.includes(sourceKey)) {
+    pageOrder.push(sourceKey);
+  }
+}
+
+function getPageCounts() {
   const counts = new Map();
   for (const img of imagesMap.values()) {
-    const k = img.sourceKey;
-    if (!counts.has(k)) counts.set(k, { label: makeFolderLabel(img), count: 0 });
-    counts.get(k).count++;
+    counts.set(img.sourceKey, (counts.get(img.sourceKey) || 0) + 1);
   }
+  return counts;
+}
+
+function refreshSourceFilter(counts) {
   if (selectedSource !== 'all' && !counts.has(selectedSource)) {
     selectedSource = 'all';
   }
-
   const prev = selectedSource;
   sourceFilterEl.innerHTML = '';
+
   const optAll = document.createElement('option');
   optAll.value = 'all';
-  optAll.textContent = `全部来源页面 (${imagesMap.size})`;
+  optAll.textContent = `全部网页汇总（共 ${pageOrder.length} 页 / ${imagesMap.size} 张）`;
   sourceFilterEl.appendChild(optAll);
 
-  for (const [key, info] of counts.entries()) {
+  pageOrder.forEach((key, idx) => {
+    const cnt = counts.get(key) || 0;
     const opt = document.createElement('option');
     opt.value = key;
-    opt.textContent = `${info.label} (${info.count})`;
+    opt.textContent = `第 ${idx + 1} 页: ${makeShortLabel(key)}（${cnt} 张）`;
     sourceFilterEl.appendChild(opt);
-  }
+  });
   sourceFilterEl.value = prev;
 }
 
 sourceFilterEl.addEventListener('change', () => {
   selectedSource = sourceFilterEl.value;
-  currentPage = 1;
   renderCurrentPage();
 });
 
@@ -282,21 +312,35 @@ function createCardElement(img) {
 }
 
 function updateCounters() {
-  refreshSourceFilter();
+  const counts = getPageCounts();
+  refreshSourceFilter(counts);
   const visible = getVisibleSorted();
-  const totalPages = Math.max(1, Math.ceil(visible.length / PAGE_SIZE));
-  if (currentPage > totalPages) currentPage = totalPages;
-
   const selectedCount = visible.filter(i => i.selected).length;
+
   document.getElementById('countTotal').textContent = imagesMap.size;
   document.getElementById('countVisible').textContent = visible.length;
   if (!dlRunning) {
-    btnSaveAll.textContent = `全部保存 (${selectedCount})`;
+    const label = selectedSource === 'all' ? '全部保存' : '保存本页';
+    btnSaveAll.textContent = `${label} (${selectedCount})`;
     btnSaveAll.className = 'primary';
   }
-  pageInfo.textContent = `列表显示：第 ${currentPage} / ${totalPages} 页（每页 ${PAGE_SIZE} 张）`;
-  btnPrevPage.disabled = currentPage <= 1;
-  btnNextPage.disabled = currentPage >= totalPages;
+
+  const totalPages = pageOrder.length;
+  if (totalPages === 0) {
+    pageInfo.textContent = '暂无已抓网页';
+    btnPrevPage.disabled = true;
+    btnNextPage.disabled = true;
+  } else if (selectedSource === 'all') {
+    pageInfo.textContent = `全部汇总（共 ${totalPages} 个网页 / ${imagesMap.size} 张）`;
+    btnPrevPage.disabled = false;
+    btnNextPage.disabled = false;
+  } else {
+    const idx = pageOrder.indexOf(selectedSource);
+    const pTag = extractPageNum(selectedSource);
+    pageInfo.textContent = `网页 ${idx + 1}/${totalPages}${pTag ? ' [' + pTag + ']' : ''}（本页 ${visible.length} 张）`;
+    btnPrevPage.disabled = idx <= 0;
+    btnNextPage.disabled = idx >= totalPages - 1;
+  }
 }
 
 function scheduleCounters() {
@@ -309,16 +353,14 @@ function scheduleCounters() {
 
 function renderCurrentPage() {
   const visible = getVisibleSorted();
-  const totalPages = Math.max(1, Math.ceil(visible.length / PAGE_SIZE));
-  if (currentPage > totalPages) currentPage = totalPages;
-
-  const start = (currentPage - 1) * PAGE_SIZE;
-  const pageItems = visible.slice(start, start + PAGE_SIZE);
+  const listToRender = (selectedSource === 'all' && visible.length > MAX_ALL_RENDER)
+    ? visible.slice(0, MAX_ALL_RENDER)
+    : visible;
 
   grid.innerHTML = '';
   renderedKeys.clear();
   const frag = document.createDocumentFragment();
-  pageItems.forEach((img) => {
+  listToRender.forEach((img) => {
     renderedKeys.add(img.url);
     frag.appendChild(createCardElement(img));
   });
@@ -334,7 +376,7 @@ function addImage(raw, fromDom = false) {
 
   const refUrl = cleanPageUrl(raw.referer || webview.getURL() || '');
   const domain = getDomain(refUrl);
-  let title = (raw.pageTitle || '').trim().slice(0, 50);
+  let title = (raw.pageTitle || '').trim().slice(0, 45);
 
   if (fromDom && refUrl) {
     if (title) urlTitleCache.set(refUrl, title);
@@ -347,7 +389,7 @@ function addImage(raw, fromDom = false) {
       title = domain;
     }
   }
-  const sourceKey = makeSourceKey(domain, title);
+  const sourceKey = refUrl || domain;
 
   if (imagesMap.has(key)) {
     const ex = imagesMap.get(key);
@@ -362,6 +404,7 @@ function addImage(raw, fromDom = false) {
       ex.domain = domain;
       ex.pageTitle = title;
       ex.sourceKey = sourceKey;
+      ensurePageInOrder(sourceKey);
       scheduleCounters();
     }
 
@@ -371,6 +414,8 @@ function addImage(raw, fromDom = false) {
     }
     return;
   }
+
+  ensurePageInOrder(sourceKey);
 
   const item = {
     order: ++seqCounter,
@@ -391,9 +436,13 @@ function addImage(raw, fromDom = false) {
   };
   imagesMap.set(key, item);
 
-  if (filterState.sortBy === 'order' && currentPage === 1 && renderedKeys.size < PAGE_SIZE && matchesFilter(item)) {
-    renderedKeys.add(key);
-    grid.appendChild(createCardElement(item));
+  // 增量插入：当前正在看本页（且未超渲染上限）时直接追加，不重载旧缩略图
+  if (filterState.sortBy === 'order' && matchesFilter(item)) {
+    const canAppend = (selectedSource === sourceKey) || (selectedSource === 'all' && renderedKeys.size < MAX_ALL_RENDER);
+    if (canAppend) {
+      renderedKeys.add(key);
+      grid.appendChild(createCardElement(item));
+    }
   }
   scheduleCounters();
 }
@@ -449,8 +498,9 @@ async function scanDomImages(includeBg = false) {
       })();
     `);
     if (res && res.items) {
-      if (res.href && res.title) urlTitleCache.set(cleanPageUrl(res.href), res.title.trim().slice(0, 50));
-      res.items.forEach(item => addImage({ ...item, referer: res.href, pageTitle: res.title }, true));
+      const cleaned = cleanPageUrl(res.href);
+      if (cleaned && res.title) urlTitleCache.set(cleaned, res.title.trim().slice(0, 45));
+      res.items.forEach(item => addImage({ ...item, referer: cleaned, pageTitle: res.title }, true));
     }
   } catch {}
 }
@@ -463,7 +513,7 @@ webview.addEventListener('console-message', (e) => {
       if (data && data.host && data.selector) {
         customNextSelectors[data.host] = data.selector;
         saveCustomSelectors();
-        batchStatus.textContent = `已记住 ${data.host} 翻页按钮`;
+        batchStatus.textContent = `已记住 ${data.host} 翻页按钮（仅用此按钮）`;
         statusText.textContent = `已记住翻页按钮：${data.selector}`;
       }
     } catch {}
@@ -540,7 +590,7 @@ document.getElementById('btnPickNext').addEventListener('click', async () => {
           cleanup();
           console.log('__IP_PICKED__:' + JSON.stringify({ host: location.hostname, selector: sel }));
           const ok = document.createElement('div');
-          ok.textContent = '已记住该网站翻页按钮！点“自动滚动”即可滚动到底后自动翻页';
+          ok.textContent = '已记住翻页按钮！点“自动滚动”即可滚动到底后精确翻 1 页';
           ok.style.cssText = 'position:fixed;top:16px;left:50%;transform:translateX(-50%);background:#059669;color:#fff;padding:10px 20px;border-radius:8px;font-size:14px;font-weight:600;z-index:2147483647;box-shadow:0 6px 20px rgba(0,0,0,.3);';
           document.body.appendChild(ok);
           setTimeout(() => ok.remove(), 2600);
@@ -567,25 +617,30 @@ document.getElementById('btnClearPickNext').addEventListener('click', () => {
   }
 });
 
-// allowPageTurn 只有在真正滚动到页面底部不动后才会变成 true，彻底杜绝提前跳页！
+// 严格修复：
+// 1. 若已指定翻页按钮，绝不再走模糊兜底（彻底杜绝误点名字里带 "Next" 的商品！）
+// 2. 每次只触发一次 el.click()（彻底杜绝 7→9 连跳两页！）
+// 3. 只有真正滑到页面底部停住后，才允许翻页！
 async function tryClickLoadMore(allowPageTurn = false) {
   if (!document.getElementById('chkLoadMore').checked) return false;
-  if (Date.now() - lastPageClickTime < 3200) return false;
+  const curUrl = cleanPageUrl(webview.getURL());
+  // 防连跳：刚点过翻页且 URL 还没变化时，至少冷却 4.5 秒
+  if (Date.now() - lastPageClickTime < 4500 && curUrl === lastTurnFromUrl) return false;
+  if (Date.now() - lastPageClickTime < 2200) return false;
 
   const host = getCurrentHost();
   const customSelector = (host && customNextSelectors[host]) || '';
   const extraWords = document.getElementById('loadMoreWords').value
     .split(/[,，]/).map(s => s.trim().toLowerCase()).filter(Boolean);
-  const words = Array.from(new Set([
+  const exactNextWords = Array.from(new Set([
     ...extraWords,
-    'voir plus', 'charger plus', 'suivant', 'page suivante',
-    'mehr laden', 'weiter', 'successivo', 'siguiente', 'volgende'
+    '>', '›', '»', '→', 'next', 'suivant', 'weiter', 'successivo', 'siguiente', 'volgende', '下一页'
   ]));
 
   try {
     const clicked = await webview.executeJavaScript(`
       (() => {
-        const words = ${JSON.stringify(words)};
+        const exactNextWords = ${JSON.stringify(exactNextWords)};
         const customSelector = ${JSON.stringify(customSelector)};
         const allowPageTurn = ${allowPageTurn ? 'true' : 'false'};
         const isVisible = (el) => {
@@ -599,71 +654,73 @@ async function tryClickLoadMore(allowPageTurn = false) {
           const r = el.getBoundingClientRect();
           return r.bottom > 0 && r.top < window.innerHeight + 350;
         };
-        const fire = (el) => {
+        // 关键：只触发 1 次标准 click()，绝不双发导致跳两页！
+        const fireOnce = (el) => {
           if (!el) return false;
-          const last = Number(el.dataset.__ipClicked || 0);
-          if (Date.now() - last < 3500) return false;
-          el.dataset.__ipClicked = String(Date.now());
+          if (window.__ipLastTurnAt && Date.now() - window.__ipLastTurnAt < 4000) return false;
+          window.__ipLastTurnAt = Date.now();
           try { el.scrollIntoView({ behavior: 'instant', block: 'center' }); } catch {}
-          const rect = el.getBoundingClientRect();
-          const opts = { bubbles: true, cancelable: true, view: window, clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2 };
-          try { el.dispatchEvent(new PointerEvent('pointerdown', opts)); } catch {}
-          try { el.dispatchEvent(new MouseEvent('mousedown', opts)); } catch {}
-          try { el.dispatchEvent(new MouseEvent('mouseup', opts)); } catch {}
-          try { el.dispatchEvent(new MouseEvent('click', opts)); } catch {}
-          try { el.click(); } catch {}
-          return true;
+          try {
+            if (typeof el.click === 'function') {
+              el.click();
+            } else {
+              el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+            }
+            return true;
+          } catch {
+            return false;
+          }
         };
+
+        // 如果用户已手动“指定翻页按钮”，只认这一个按钮，绝不乱点别的！
+        if (customSelector) {
+          if (!allowPageTurn) return false;
+          const el = document.querySelector(customSelector);
+          if (el && isVisible(el) && fireOnce(el)) return '指定按钮';
+          return false;
+        }
 
         const allBtns = Array.from(document.querySelectorAll('button, a, [role="button"]'));
 
-        // 1. 同页追加的“加载更多”按钮，进入屏幕即可点击
+        // 1. 同页“加载更多”文字按钮（要求短文字，避免误点商品标题）
         const loadMoreOnly = ['加载更多', '查看更多', 'load more', 'show more', 'mostra di più', 'voir plus', 'charger plus', 'mehr laden'];
         for (const el of allBtns) {
           if (!isVisible(el) || !isInViewport(el)) continue;
           const txt = (el.innerText || el.textContent || '').trim().toLowerCase();
-          if (txt && txt.length <= 35 && loadMoreOnly.some(w => txt.includes(w)) && fire(el)) return 'load-more';
+          if (txt && txt.length <= 20 && loadMoreOnly.some(w => txt === w || txt.includes(w))) {
+            if (fireOnce(el)) return 'load-more';
+          }
         }
 
-        // 关键修复：只有真正滚动到底部不动后，才允许点“指定翻页按钮”或“下一页”！
         if (!allowPageTurn) return false;
 
-        // 0. 最高优先级：手动指定的翻页按钮
-        if (customSelector) {
-          const el = document.querySelector(customSelector);
-          if (el && isVisible(el) && fire(el)) return '指定按钮';
-        }
-
-        // 2. 属性/图标类名
+        // 2. 语义属性匹配（严格限定 rel=next 或分页容器内）
         const attrSelectors = [
-          'a[rel="next"]', 'link[rel="next"]',
-          '[aria-label*="next" i]', '[aria-label*="suivant" i]', '[aria-label*="weiter" i]', '[aria-label*="下一页" i]',
-          '[title*="next" i]', '[title*="suivant" i]', '[data-testid*="next" i]',
-          '.next a, a.next, button.next, li.next > a, [class*="pagination" i] [class*="next" i], [class*="pager" i] [class*="next" i], [class*="arrow-right" i], [class*="chevron-right" i]'
+          'a[rel="next"]',
+          '[class*="pagination" i] a[aria-label*="next" i], [class*="pagination" i] button[aria-label*="next" i]',
+          '[class*="pagination" i] [class*="next" i], [class*="pager" i] [class*="next" i]',
+          'li.next > a, a.next[href]'
         ];
         for (const sel of attrSelectors) {
-          const el = document.querySelector(sel);
-          if (!el) continue;
-          if (el.tagName === 'LINK' && el.href) { location.href = el.href; return 'link-next'; }
-          const target = el.closest('a, button, [role="button"]') || el;
-          if (isVisible(target) && fire(target)) return 'attr-next';
+          const raw = document.querySelector(sel);
+          if (!raw) continue;
+          const target = raw.closest('a, button, [role="button"]') || raw;
+          if (isVisible(target) && fireOnce(target)) return 'attr-next';
         }
 
-        // 3. 符号 / 文字下一页
+        // 3. 精确文字/符号匹配（绝不使用 includes('next') 防止误点 "Gist Next" 商品！）
         for (const el of allBtns) {
           if (!isVisible(el)) continue;
           const txt = (el.innerText || el.textContent || '').trim().toLowerCase();
-          if (!txt || txt.length > 25) continue;
-          if (['>', '›', '»', '→', 'next', 'suivant'].includes(txt) || words.some(w => txt === w)) {
-            if (fire(el)) return 'text-next';
+          if (txt && txt.length <= 12 && exactNextWords.includes(txt)) {
+            if (fireOnce(el)) return 'text-next';
           }
         }
 
         // 4. 数字页码序列识别
         const numEls = Array.from(document.querySelectorAll('a, button, li, span')).filter(el => {
           if (!isVisible(el) || el.children.length > 1) return false;
-          const t = (el.innerText || el.textContent || '').trim();
-          return /^\\d{1,4}$/.test(t);
+          return /^\\d{1,4}$/.test((el.innerText || el.textContent || '').trim());
         });
         const groups = new Map();
         for (const el of numEls) {
@@ -676,9 +733,9 @@ async function tryClickLoadMore(allowPageTurn = false) {
         for (const [, items] of groups.entries()) {
           const uniq = Array.from(new Set(items.map(el => parseInt((el.innerText || '').trim(), 10)))).sort((a, b) => a - b);
           if (uniq.length < 3) continue;
-          let hasConsecutive = false;
-          for (let i = 1; i < uniq.length; i++) if (uniq[i] === uniq[i - 1] + 1) hasConsecutive = true;
-          if (!hasConsecutive) continue;
+          let consec = false;
+          for (let i = 1; i < uniq.length; i++) if (uniq[i] === uniq[i - 1] + 1) consec = true;
+          if (!consec) continue;
 
           let activeNum = null;
           for (const el of items) {
@@ -700,7 +757,7 @@ async function tryClickLoadMore(allowPageTurn = false) {
           }
           if (activeNum !== null) {
             const nextEl = items.find(el => parseInt((el.innerText || '').trim(), 10) === activeNum + 1);
-            if (nextEl && fire(nextEl.closest('a, button, [role="button"]') || nextEl)) return 'page-' + (activeNum + 1);
+            if (nextEl && fireOnce(nextEl.closest('a, button, [role="button"]') || nextEl)) return 'page-' + (activeNum + 1);
           }
         }
         return false;
@@ -709,7 +766,8 @@ async function tryClickLoadMore(allowPageTurn = false) {
 
     if (clicked) {
       lastPageClickTime = Date.now();
-      batchStatus.textContent = `已自动翻页 (${clicked})`;
+      lastTurnFromUrl = curUrl;
+      batchStatus.textContent = `已翻页 (${clicked})`;
       return true;
     }
     return false;
@@ -847,7 +905,6 @@ function stopAutoScroll() {
   btnAutoScroll.className = 'primary';
 }
 
-// 先滚动并确认真正到达底部停住，才允许触发翻页！
 async function autoScrollTick() {
   if (!autoScrolling) return;
   let turned = false;
@@ -865,11 +922,10 @@ async function autoScrollTick() {
     `);
 
     await scanDomImages(false);
-    const allowPageTurn = Boolean(scrollInfo && scrollInfo.atBottom);
-    turned = await tryClickLoadMore(allowPageTurn);
+    turned = await tryClickLoadMore(Boolean(scrollInfo && scrollInfo.atBottom));
   } catch {}
   if (autoScrolling) {
-    const nextDelay = turned ? Math.max(3000, getScrollIntervalMs()) : getScrollIntervalMs();
+    const nextDelay = turned ? Math.max(3500, getScrollIntervalMs()) : getScrollIntervalMs();
     scrollTimer = setTimeout(autoScrollTick, nextDelay);
   }
 }
@@ -942,7 +998,7 @@ document.getElementById('btnStartBatch').addEventListener('click', async () => {
       await wait(getScrollIntervalMs());
       await scanDomImages(false);
       const clicked = await tryClickLoadMore(Boolean(scrollInfo && scrollInfo.atBottom));
-      if (clicked) { stall = 0; await wait(Math.max(2500, getScrollIntervalMs())); continue; }
+      if (clicked) { stall = 0; await wait(Math.max(3000, getScrollIntervalMs())); continue; }
       const h = scrollInfo ? scrollInfo.docH : 0;
       if (h === lastHeight && scrollInfo.atBottom) { stall++; if (stall >= 3) break; } else { stall = 0; lastHeight = h; }
     }
@@ -959,22 +1015,34 @@ window.api.onImageDetected((d) => addImage(d, false));
 window.api.onExternalImages((payload) => {
   const list = Array.isArray(payload.images) ? payload.images : [];
   const ref = cleanPageUrl(payload.url || '');
-  const title = (payload.title || '').trim().slice(0, 50);
+  const title = (payload.title || '').trim().slice(0, 45);
   if (ref && title) urlTitleCache.set(ref, title);
   list.forEach((item) => addImage({ ...item, referer: ref, pageTitle: title }, true));
-  const key = makeSourceKey(getDomain(ref), title);
-  selectedSource = key;
-  currentPage = 1;
-  statusText.textContent = `已从真 Chrome 导入 ${list.length} 张图片（已自动切到该页面分组）`;
+  selectedSource = ref || 'all';
+  statusText.textContent = `已从真 Chrome 导入 ${list.length} 张图片（已单独归为一页）`;
   renderCurrentPage();
 });
 
+// 1:1 切换真实已抓取的网页（不再硬拆 60 张）
 btnPrevPage.addEventListener('click', () => {
-  if (currentPage > 1) { currentPage--; renderCurrentPage(); }
+  if (!pageOrder.length) return;
+  if (selectedSource === 'all') {
+    selectedSource = pageOrder[pageOrder.length - 1];
+  } else {
+    const idx = pageOrder.indexOf(selectedSource);
+    if (idx > 0) selectedSource = pageOrder[idx - 1];
+  }
+  renderCurrentPage();
 });
 btnNextPage.addEventListener('click', () => {
-  const totalPages = Math.max(1, Math.ceil(getVisibleSorted().length / PAGE_SIZE));
-  if (currentPage < totalPages) { currentPage++; renderCurrentPage(); }
+  if (!pageOrder.length) return;
+  if (selectedSource === 'all') {
+    selectedSource = pageOrder[0];
+  } else {
+    const idx = pageOrder.indexOf(selectedSource);
+    if (idx < pageOrder.length - 1) selectedSource = pageOrder[idx + 1];
+  }
+  renderCurrentPage();
 });
 
 document.getElementById('btnGo').addEventListener('click', () => {
@@ -989,8 +1057,9 @@ document.getElementById('btnReload').addEventListener('click', () => webview.rel
 document.getElementById('btnClear').addEventListener('click', () => {
   imagesMap.clear();
   renderedKeys.clear();
+  pageOrder.length = 0;
+  urlTitleCache.clear();
   selectedSource = 'all';
-  currentPage = 1;
   renderCurrentPage();
 });
 document.getElementById('btnScanNow').addEventListener('click', () => scanDomImages(true));
@@ -1058,7 +1127,6 @@ document.getElementById('btnApplyFilter').addEventListener('click', () => {
     exclude: document.getElementById('kwExclude').value.split(/[,，]/).map(s => s.trim().toLowerCase()).filter(Boolean),
     sortBy: document.getElementById('sortBy').value
   };
-  currentPage = 1;
   filterModal.classList.remove('open');
   renderCurrentPage();
 });
