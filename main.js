@@ -1,10 +1,15 @@
-const { app, BrowserWindow, ipcMain, dialog, session, shell, clipboard, net } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, session, shell, clipboard, net, powerSaveBlocker } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 const http = require('http');
 
+// 隐藏自动化特征 + 彻底禁用后台休眠/遮挡冻结/定时器降频
 app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled');
+app.commandLine.appendSwitch('disable-background-timer-throttling');
+app.commandLine.appendSwitch('disable-renderer-backgrounding');
+app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
+app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
 
 const chromeVer = process.versions.chrome || '126.0.0.0';
 const majorVer = chromeVer.split('.')[0];
@@ -92,8 +97,6 @@ function startLocalBridge() {
           const count = Array.isArray(payload.images) ? payload.images.length : 0;
           if (mainWindow && !mainWindow.isDestroyed()) {
             mainWindow.webContents.send('external-images', payload);
-            if (mainWindow.isMinimized()) mainWindow.restore();
-            mainWindow.focus();
           }
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: true, received: count }));
@@ -115,8 +118,10 @@ function startLocalBridge() {
   server.listen(BRIDGE_PORT, '127.0.0.1');
 }
 
+// 对主窗口和所有内置 <webview> 强制禁用后台降频 + 真实 Chrome User-Agent
 app.on('web-contents-created', (_, contents) => {
   contents.setUserAgent(CLEAN_UA);
+  try { contents.setBackgroundThrottling(false); } catch {}
 });
 
 function createWindow() {
@@ -171,10 +176,12 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.js'),
       webviewTag: true,
       contextIsolation: true,
-      nodeIntegration: false
+      nodeIntegration: false,
+      backgroundThrottling: false // 关键：后台/最小化/被遮挡时绝不降频
     }
   });
 
+  try { mainWindow.webContents.setBackgroundThrottling(false); } catch {}
   mainWindow.loadFile('index.html');
   startLocalBridge();
 }
@@ -325,7 +332,12 @@ ipcMain.handle('save-image-file', async (_, { batchId, buffer, saveDir, subfolde
   }
 });
 
-app.whenReady().then(createWindow);
+app.whenReady().then(() => {
+  // 防止 Windows 系统自动挂起本软件进程
+  try { powerSaveBlocker.start('prevent-app-suspension'); } catch {}
+  createWindow();
+});
+
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
 });
